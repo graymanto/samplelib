@@ -22,6 +22,42 @@ def wav(path):
 
 with tempfile.TemporaryDirectory() as tmp:
     base=pathlib.Path(tmp);root=base/"store";home=base/"app"
+    help_home = base / "help-home"
+    for topic in (
+        "init", "doctor", "config", "config set",
+        "library", "library add", "library map", "library list", "library unmap",
+        "scan", "search", "sample", "sample show", "sample set",
+        "rule", "rule add", "rule list", "discover", "instrument",
+        "instrument show", "instrument build", "convert", "rename", "rename plan",
+        "rename apply", "catalog", "catalog stats", "catalog export", "catalog import",
+    ):
+        for flag in ("--help", "-h"):
+            result = subprocess.run(
+                [*APP, "--home", str(help_home), *topic.split(), flag],
+                capture_output=True, text=True, check=True,
+            )
+            usage = [line for line in result.stdout.splitlines() if line.startswith("Usage:")]
+            prefix = f"Usage: samplib {topic}"
+            assert usage and all(line == prefix or line.startswith(prefix + " ") for line in usage), result.stdout
+
+    for arguments, expected in (
+        (["--help"], "Usage: samplib [--home DIR]"),
+        (["help", "catalog", "import"], "Usage: samplib catalog import FILE"),
+        (["catalog", "--help", "export"], "Usage: samplib catalog export FILE"),
+    ):
+        result = subprocess.run(
+            [*APP, "--home", str(help_home), *arguments],
+            capture_output=True, text=True, check=True,
+        )
+        assert expected in result.stdout, result.stdout
+
+    invalid = subprocess.run(
+        [*APP, "--home", str(help_home), "catalog", "missing", "--help"],
+        capture_output=True, text=True,
+    )
+    assert invalid.returncode == 1 and "Unknown help topic: catalog missing" in invalid.stderr
+    assert not help_home.exists()
+
     for note in ["C4","F4","A4"]:
         for rr in [1,2]:
             wav(root/"Pack"/"One Shots"/f"Flute_{note}_RR{rr:02}.wav")

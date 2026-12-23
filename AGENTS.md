@@ -6,7 +6,7 @@ and docs/ROADMAP.md before extending the app.
 
 ## Principles
 
-- C#/.NET 10, direct parameterized SQLite SQL, simple modules, no ORM, container,
+- C#/.NET 11, direct parameterized SQLite SQL, simple modules, no ORM, container,
   server, DI framework or speculative abstractions. One project is sufficient.
 - CLI first. Modules must remain callable independently of invocation and
   presentation. External tools behind small adapters using ProcessStartInfo

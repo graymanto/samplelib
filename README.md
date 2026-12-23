@@ -6,30 +6,35 @@ or required Python runtime. The original sample packs remain untouched.
 
 ## Quick start
 
-Install the .NET 10 SDK. In the repository root:
+Install the .NET 11 SDK (see `global.json`). From the repository root:
 
 ```sh
-dotnet build src/SampleLib -c Release
-dotnet run --project src/SampleLib -c Release --no-build -- help
-```
-
-For everyday use, publish the app and add its directory to your PATH:
-
-```sh
-dotnet publish src/SampleLib -c Release -o ./publish
+./dev.sh setup
+./dev.sh build
+./dev.sh run help
+./dev.sh publish
 ./publish/samplib help
 ```
 
-On Windows run `publish\samplib.exe`. This build uses the installed .NET 10 runtime.
-For self-contained distribution, publish on your target platform with a matching RID
-(`osx-arm64`, `osx-x64`, `win-x64`, `linux-x64`, etc.):
+With PowerShell 7, use `./dev.ps1` with the same commands. On Windows the
+published executable is `publish/samplib.exe`. Publish builds a self-contained
+single-file executable for the current OS and architecture, including native SQLite.
+Native AOT and trimming remain disabled pending SQLite and serialization testing.
 
-```sh
-dotnet publish src/SampleLib -c Release -r osx-arm64 --self-contained -o ./publish
+Run `./dev.sh deploy` to publish and copy the executable to `SAMPLELIB_DEPLOY_DIR`.
+Set it in the environment or add this line to a local, Git-ignored `.env` file:
+
+```dotenv
+SAMPLELIB_DEPLOY_DIR=~/bin
 ```
 
-Native AOT is intentionally not enabled until SQLite and serialization are tested
-with trimming. No purchased sampler is required to index files or create SFZ.
+An environment value takes precedence. The scripts expand a leading `~/` to your
+home directory and resolve relative deployment paths from the repository root.
+
+Use `./dev.sh --help` to list development commands and `./dev.sh test --help`
+for help with a specific command. SampleLib accepts `--help` and `-h` on
+commands and verbs, for example `samplib instrument build --help` or
+`./dev.sh run instrument build --help`.
 
 ## Your first library
 
@@ -246,12 +251,15 @@ machine. No multi-machine live SQLite access. See docs/ROADMAP.md for sync plans
 ## Development and verification
 
 ```sh
-dotnet build src/SampleLib -c Release
-python3 tests/smoke.py dotnet src/SampleLib/bin/Release/net10.0/samplib.dll
+./dev.sh test
 ```
 
-Python is used only for the integration test harness, which creates synthetic
-WAV files and a fake converter (POSIX). Linux testing is included in this
-release; real ConvertWithMoss, Windows/macOS binaries and actual MSoundFactory
-playback are not yet integration-tested. No real sample content is bundled.
+Use `./dev.sh format` (also available as `spacing`) to run the Spacing tool
+imported from Ascom.Environment, then the repository-local CSharpier tool.
+Setup restores the NuGet dependencies and CSharpier.
+
+The Python smoke tests create synthetic WAV files and a fake converter (POSIX).
+The .NET 11 scripts and bundle were exercised on Apple Silicon macOS.
+Windows publishing, real ConvertWithMoss, and MSoundFactory playback remain
+untested. No real sample content is bundled.
 See docs/ROADMAP.md and AGENTS.md for the next development increments.

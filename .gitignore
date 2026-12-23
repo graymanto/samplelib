@@ -8,3 +8,5 @@ publish/
 *.user
 .vs/
 .DS_Store
+
+/.env

@@ -1,22 +1,29 @@
-using Microsoft.Data.Sqlite;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Microsoft.Data.Sqlite;
 
 namespace SampleLib;
 
 public sealed class Catalog : IDisposable
 {
     private readonly SqliteConnection db;
+
     public Catalog(string path)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        db = new(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
+        db = new(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()
+        );
         db.Open();
         Execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+
         var version = Convert.ToInt32(Scalar("PRAGMA user_version;"), CultureInfo.InvariantCulture);
-        if (version > 1) throw new InvalidOperationException("Catalogue created by a newer version");
-        Execute("""
+        if (version > 1)
+            throw new InvalidOperationException("Catalogue created by a newer version");
+
+        Execute(
+            """
             CREATE TABLE IF NOT EXISTS libraries(id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT);
             CREATE TABLE IF NOT EXISTS samples(
                rowid INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, library TEXT NOT NULL REFERENCES libraries(id),
@@ -37,131 +44,406 @@ public sealed class Catalog : IDisposable
                 INSERT INTO search_index(rowid,name,relative,instrument,tags) VALUES(new.rowid,new.name,new.relative,new.instrument,new.tags); END;
             CREATE TABLE IF NOT EXISTS conversions(signature TEXT PRIMARY KEY, output TEXT NOT NULL, created TEXT NOT NULL);
             PRAGMA user_version=1;
-            """);
+            """
+        );
     }
-    private SqliteCommand Cmd(string sql, params (string,object?)[] args)
+
+    private SqliteCommand Cmd(string sql, params (string, object?)[] args)
     {
-        var cmd=db.CreateCommand(); cmd.CommandText=sql;
-        foreach(var (key,value) in args) cmd.Parameters.AddWithValue(key,value ?? DBNull.Value);
+        var cmd = db.CreateCommand();
+        cmd.CommandText = sql;
+
+        foreach (var (key, value) in args)
+            cmd.Parameters.AddWithValue(key, value ?? DBNull.Value);
+
         return cmd;
     }
-    private void Execute(string sql, params (string,object?)[] args) { using var c=Cmd(sql,args); c.ExecuteNonQuery(); }
-    private object? Scalar(string sql, params (string,object?)[] args) { using var c=Cmd(sql,args); return c.ExecuteScalar(); }
-    public void AddLibrary(Library l) => Execute("INSERT INTO libraries VALUES($id,$name,$source) ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=COALESCE(excluded.source,libraries.source)",("$id",l.Id),("$name",l.Name),("$source",l.Source));
+
+    private void Execute(string sql, params (string, object?)[] args)
+    {
+        using var c = Cmd(sql, args);
+        c.ExecuteNonQuery();
+    }
+
+    private object? Scalar(string sql, params (string, object?)[] args)
+    {
+        using var c = Cmd(sql, args);
+        return c.ExecuteScalar();
+    }
+
+    public void AddLibrary(Library l) =>
+        Execute(
+            "INSERT INTO libraries VALUES($id,$name,$source) ON CONFLICT(id) DO UPDATE SET name=excluded.name,source=COALESCE(excluded.source,libraries.source)",
+            ("$id", l.Id),
+            ("$name", l.Name),
+            ("$source", l.Source)
+        );
+
     public List<Library> Libraries()
     {
-        using var c=Cmd("SELECT id,name,source FROM libraries ORDER BY id"); using var r=c.ExecuteReader();
-        var list=new List<Library>(); while(r.Read()) list.Add(new(r.GetString(0),r.GetString(1),r.IsDBNull(2)?null:r.GetString(2))); return list;
+        using var c = Cmd("SELECT id,name,source FROM libraries ORDER BY id");
+        using var r = c.ExecuteReader();
+        var list = new List<Library>();
+        while (r.Read())
+            list.Add(new(r.GetString(0), r.GetString(1), r.IsDBNull(2) ? null : r.GetString(2)));
+        return list;
     }
-    public bool LibraryExists(string id) => Scalar("SELECT 1 FROM libraries WHERE id=$id",("$id",id)) != null;
+
+    public bool LibraryExists(string id) =>
+        Scalar("SELECT 1 FROM libraries WHERE id=$id", ("$id", id)) != null;
+
     public void Begin() => Execute("BEGIN IMMEDIATE");
+
     public void Commit() => Execute("COMMIT");
+
     public void Rollback() => Execute("ROLLBACK");
-    public bool Unchanged(string id, long size, long modified, string scanKey) => Scalar("SELECT 1 FROM samples WHERE id=$id AND size=$size AND modified=$modified AND scan_key=$scan",("$id",id),("$size",size),("$modified",modified),("$scan",scanKey))!=null;
-    private Dictionary<string,string> Overrides(string id)
+
+    public bool Unchanged(string id, long size, long modified, string scanKey) =>
+        Scalar(
+            "SELECT 1 FROM samples WHERE id=$id AND size=$size AND modified=$modified AND scan_key=$scan",
+            ("$id", id),
+            ("$size", size),
+            ("$modified", modified),
+            ("$scan", scanKey)
+        ) != null;
+
+    private Dictionary<string, string> Overrides(string id)
     {
-        var item=Scalar("SELECT body FROM overrides WHERE id=$id",("$id",id)) as string;
-        return item==null?new():JsonSerializer.Deserialize<Dictionary<string,string>>(item,Util.Json)!;
+        var item = Scalar("SELECT body FROM overrides WHERE id=$id", ("$id", id)) as string;
+        return item == null
+            ? new()
+            : JsonSerializer.Deserialize<Dictionary<string, string>>(item, Util.Json)!;
     }
-    public void Upsert(Sample input,string scanKey)
+
+    public void Upsert(Sample input, string scanKey)
     {
-        var s=Apply(input,Overrides(input.Id));
-        Execute("""
+        var s = Apply(input, Overrides(input.Id));
+
+        Execute(
+            """
             INSERT INTO samples(id,library,relative,name,kind,type,instrument,tags,note,bpm,musical_key,duration,channels,size,modified,scan_key,body)
             VALUES($id,$lib,$rel,$name,$kind,$type,$inst,$tags,$note,$bpm,$key,$duration,$channels,$size,$modified,$scan,$body)
             ON CONFLICT(id) DO UPDATE SET name=excluded.name,type=excluded.type,instrument=excluded.instrument,tags=excluded.tags,note=excluded.note,bpm=excluded.bpm,musical_key=excluded.musical_key,duration=excluded.duration,channels=excluded.channels,size=excluded.size,modified=excluded.modified,scan_key=excluded.scan_key,body=excluded.body
-            """,("$id",s.Id),("$lib",s.Library),("$rel",s.Relative),("$name",s.Name),("$kind",s.Kind),("$type",s.Type),("$inst",s.Instrument),("$tags",s.Tags),("$note",s.Note),("$bpm",s.Bpm),("$key",s.Key),("$duration",s.Audio.Duration),("$channels",s.Audio.Channels),("$size",s.Size),("$modified",s.Modified),("$scan",scanKey),("$body",JsonSerializer.Serialize(input with { Resolved=null },Util.Json)));
+            """,
+            ("$id", s.Id),
+            ("$lib", s.Library),
+            ("$rel", s.Relative),
+            ("$name", s.Name),
+            ("$kind", s.Kind),
+            ("$type", s.Type),
+            ("$inst", s.Instrument),
+            ("$tags", s.Tags),
+            ("$note", s.Note),
+            ("$bpm", s.Bpm),
+            ("$key", s.Key),
+            ("$duration", s.Audio.Duration),
+            ("$channels", s.Audio.Channels),
+            ("$size", s.Size),
+            ("$modified", s.Modified),
+            ("$scan", scanKey),
+            ("$body", JsonSerializer.Serialize(input with { Resolved = null }, Util.Json))
+        );
     }
-    private static Sample Apply(Sample s,Dictionary<string,string> o)
+
+    private static Sample Apply(Sample s, Dictionary<string, string> o)
     {
-        string Get(string k,string v)=>o.GetValueOrDefault(k,v);
-        int? Int(string k,int? v)=>o.TryGetValue(k,out var text)?text==""?null:int.Parse(text,CultureInfo.InvariantCulture):v;
-        double? Double(string k,double? v)=>o.TryGetValue(k,out var text)?text==""?null:double.Parse(text,CultureInfo.InvariantCulture):v;
-        return s with { Name=Get("name",s.Name),Type=Get("type",s.Type),Instrument=Get("instrument",s.Instrument),Stem=Get("group",s.Stem),Tags=s.Tags+" "+Get("tags",""),Note=Int("note",s.Note),Bpm=Double("bpm",s.Bpm),Key=Get("key",s.Key??""),Velocity=Int("velocity",s.Velocity),RoundRobin=Int("rr",s.RoundRobin),Confidence=o.ContainsKey("type")?1:s.Confidence,Evidence=o.Count>0?s.Evidence+"; manual: "+string.Join(",",o.Keys):s.Evidence };
+        string Get(string k, string v) => o.GetValueOrDefault(k, v);
+
+        int? Int(string k, int? v) =>
+            o.TryGetValue(k, out var text)
+                ? text == ""
+                    ? null
+                    : int.Parse(text, CultureInfo.InvariantCulture)
+                : v;
+
+        double? Double(string k, double? v) =>
+            o.TryGetValue(k, out var text)
+                ? text == ""
+                    ? null
+                    : double.Parse(text, CultureInfo.InvariantCulture)
+                : v;
+
+        return s with
+        {
+            Name = Get("name", s.Name),
+            Type = Get("type", s.Type),
+            Instrument = Get("instrument", s.Instrument),
+            Stem = Get("group", s.Stem),
+            Tags = s.Tags + " " + Get("tags", ""),
+            Note = Int("note", s.Note),
+            Bpm = Double("bpm", s.Bpm),
+            Key = Get("key", s.Key ?? ""),
+            Velocity = Int("velocity", s.Velocity),
+            RoundRobin = Int("rr", s.RoundRobin),
+            Confidence = o.ContainsKey("type") ? 1 : s.Confidence,
+            Evidence =
+                o.Count > 0 ? s.Evidence + "; manual: " + string.Join(",", o.Keys) : s.Evidence,
+        };
     }
+
     public Sample Get(string id)
     {
-        if (id.Length < 4 || !id.All(Uri.IsHexDigit)) throw new ArgumentException("Use at least four hex digits of the sample ID");
-        var matches=Read("SELECT s.body,o.body FROM samples s LEFT JOIN overrides o ON s.id=o.id WHERE s.id LIKE $id LIMIT 2",("$id",id+"%")).ToList();
-        return matches.Count==1?matches[0]:throw new ArgumentException(matches.Count==0?"Unknown sample":"Ambiguous ID prefix");
+        if (id.Length < 4 || !id.All(Uri.IsHexDigit))
+            throw new ArgumentException("Use at least four hex digits of the sample ID");
+
+        var matches = Read(
+                "SELECT s.body,o.body FROM samples s LEFT JOIN overrides o ON s.id=o.id WHERE s.id LIKE $id LIMIT 2",
+                ("$id", id + "%")
+            )
+            .ToList();
+        return matches.Count == 1
+            ? matches[0]
+            : throw new ArgumentException(
+                matches.Count == 0 ? "Unknown sample" : "Ambiguous ID prefix"
+            );
     }
-    public void Set(string id,string field,string value,bool clear)
+
+    public void Set(string id, string field, string value, bool clear)
     {
-        var existing=Get(id);
-        string[] fields=["name","type","instrument","tags","note","bpm","key","velocity","rr","group"];
-        if (!fields.Contains(field)) throw new ArgumentException("Unknown metadata field");
-        if(!clear)
+        var existing = Get(id);
+        string[] fields =
+        [
+            "name",
+            "type",
+            "instrument",
+            "tags",
+            "note",
+            "bpm",
+            "key",
+            "velocity",
+            "rr",
+            "group",
+        ];
+        if (!fields.Contains(field))
+            throw new ArgumentException("Unknown metadata field");
+
+        if (!clear)
         {
-            if(field=="type" && !new[]{"oneshot","loop","unknown","patch","fx"}.Contains(value)) throw new ArgumentException("Unknown type");
-            if(field is "note" or "velocity" or "rr" && value!="" && (!int.TryParse(value,out int n)||n<0||n>127)) throw new ArgumentException("Expected MIDI integer 0–127");
-            if(field=="bpm" && value!="" && (!double.TryParse(value,CultureInfo.InvariantCulture,out var b)||!double.IsFinite(b)||b<=0)) throw new ArgumentException("Expected positive BPM");
+            if (
+                field == "type"
+                && !new[] { "oneshot", "loop", "unknown", "patch", "fx" }.Contains(value)
+            )
+                throw new ArgumentException("Unknown type");
+            if (
+                field is "note" or "velocity" or "rr"
+                && value != ""
+                && (!int.TryParse(value, out int n) || n < 0 || n > 127)
+            )
+                throw new ArgumentException("Expected MIDI integer 0–127");
+            if (
+                field == "bpm"
+                && value != ""
+                && (
+                    !double.TryParse(value, CultureInfo.InvariantCulture, out var b)
+                    || !double.IsFinite(b)
+                    || b <= 0
+                )
+            )
+                throw new ArgumentException("Expected positive BPM");
         }
-        var raw = JsonSerializer.Deserialize<Sample>((string)Scalar("SELECT body FROM samples WHERE id=$id",("$id",existing.Id))!,Util.Json)!;
-        var scan=(string)Scalar("SELECT scan_key FROM samples WHERE id=$id",("$id",existing.Id))!;
-        var o=Overrides(existing.Id); if(clear)o.Remove(field);else o[field]=value;
+
+        var raw = JsonSerializer.Deserialize<Sample>(
+            (string)Scalar("SELECT body FROM samples WHERE id=$id", ("$id", existing.Id))!,
+            Util.Json
+        )!;
+        var scan = (string)
+            Scalar("SELECT scan_key FROM samples WHERE id=$id", ("$id", existing.Id))!;
+        var o = Overrides(existing.Id);
+        if (clear)
+            o.Remove(field);
+        else
+            o[field] = value;
+
         Begin();
-        try { Execute("INSERT INTO overrides VALUES($id,$body) ON CONFLICT(id) DO UPDATE SET body=excluded.body",("$id",existing.Id),("$body",JsonSerializer.Serialize(o,Util.Json))); Upsert(raw,scan); Commit(); }
-        catch { Rollback(); throw; }
-    }
-    private IEnumerable<Sample> Read(string sql,params (string,object?)[] args)
-    {
-        using var c=Cmd(sql,args);using var r=c.ExecuteReader();
-        while(r.Read())
+
+        try
         {
-            var item=JsonSerializer.Deserialize<Sample>(r.GetString(0),Util.Json)!;
-            yield return Apply(item,r.IsDBNull(1)?new():JsonSerializer.Deserialize<Dictionary<string,string>>(r.GetString(1),Util.Json)!);
+            Execute(
+                "INSERT INTO overrides VALUES($id,$body) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                ("$id", existing.Id),
+                ("$body", JsonSerializer.Serialize(o, Util.Json))
+            );
+            Upsert(raw, scan);
+            Commit();
+        }
+        catch
+        {
+            Rollback();
+            throw;
         }
     }
-    public IEnumerable<Sample> Search(string query,bool includePatches=false)
+
+    private IEnumerable<Sample> Read(string sql, params (string, object?)[] args)
     {
-        var where=new List<string>();var args=new List<(string,object?)>();var order="s.library,s.relative";
-        if(!includePatches)where.Add("s.kind='audio'");
-        foreach(Match match in Regex.Matches(query,@"(?:[^\s""]|""[^""]*"")+"))
+        using var c = Cmd(sql, args);
+        using var r = c.ExecuteReader();
+
+        while (r.Read())
         {
-            var token=match.Value.Replace("\"","");bool not=token.StartsWith('-');if(not)token=token[1..];
-            int colon=token.IndexOf(':'); string field=colon>0?token[..colon]:""; string value=colon>0?token[(colon+1)..]:token;
-            if(string.IsNullOrWhiteSpace(value))continue;
-            string param="$p"+args.Count;string clause;
-            string? column=field switch {"type"=>"type","library"=>"library","instrument"=>"instrument","key"=>"musical_key","kind"=>"kind","note"=>"note","bpm"=>"bpm","duration"=>"duration","channels"=>"channels",_=>null};
-            if(column is "note" or "bpm" or "duration" or "channels")
+            var item = JsonSerializer.Deserialize<Sample>(r.GetString(0), Util.Json)!;
+            yield return Apply(
+                item,
+                r.IsDBNull(1)
+                    ? new()
+                    : JsonSerializer.Deserialize<Dictionary<string, string>>(
+                        r.GetString(1),
+                        Util.Json
+                    )!
+            );
+        }
+    }
+
+    public IEnumerable<Sample> Search(string query, bool includePatches = false)
+    {
+        var where = new List<string>();
+        var args = new List<(string, object?)>();
+        var order = "s.library,s.relative";
+
+        if (!includePatches)
+            where.Add("s.kind='audio'");
+
+        foreach (Match match in Regex.Matches(query, @"(?:[^\s""]|""[^""]*"")+"))
+        {
+            var token = match.Value.Replace("\"", "");
+            bool not = token.StartsWith('-');
+            if (not)
+                token = token[1..];
+
+            int colon = token.IndexOf(':');
+            string field = colon > 0 ? token[..colon] : "";
+            string value = colon > 0 ? token[(colon + 1)..] : token;
+            if (string.IsNullOrWhiteSpace(value))
+                continue;
+
+            string param = "$p" + args.Count;
+            string clause;
+            string? column = field switch
             {
-                if(value.Contains(".."))
+                "type" => "type",
+                "library" => "library",
+                "instrument" => "instrument",
+                "key" => "musical_key",
+                "kind" => "kind",
+                "note" => "note",
+                "bpm" => "bpm",
+                "duration" => "duration",
+                "channels" => "channels",
+                _ => null,
+            };
+
+            if (column is "note" or "bpm" or "duration" or "channels")
+            {
+                if (value.Contains(".."))
                 {
-                    var parts=value.Split("..",StringSplitOptions.None);
-                    if(parts.Length!=2)throw new ArgumentException("Invalid range");
-                    clause=$"s.{column} BETWEEN {param} AND {param}b";args.Add((param,double.Parse(parts[0],CultureInfo.InvariantCulture)));args.Add((param+"b",double.Parse(parts[1],CultureInfo.InvariantCulture)));
+                    var parts = value.Split("..", StringSplitOptions.None);
+                    if (parts.Length != 2)
+                        throw new ArgumentException("Invalid range");
+
+                    clause = $"s.{column} BETWEEN {param} AND {param}b";
+                    args.Add((param, double.Parse(parts[0], CultureInfo.InvariantCulture)));
+                    args.Add((param + "b", double.Parse(parts[1], CultureInfo.InvariantCulture)));
                 }
-                else { var m=Regex.Match(value,@"^(>=|<=|>|<|=)?(.+)$");clause=$"s.{column} {(m.Groups[1].Success?m.Groups[1].Value:"=")} {param}";args.Add((param,double.Parse(m.Groups[2].Value,CultureInfo.InvariantCulture))); }
+                else
+                {
+                    var m = Regex.Match(value, @"^(>=|<=|>|<|=)?(.+)$");
+                    clause =
+                        $"s.{column} {(m.Groups[1].Success ? m.Groups[1].Value : "=")} {param}";
+                    args.Add(
+                        (param, double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture))
+                    );
+                }
             }
-            else if(column!=null){clause=$"s.{column} = {param} COLLATE NOCASE";args.Add((param,value));}
-            else if(field=="pack"){clause=$"instr(lower(s.relative),lower({param})) > 0";args.Add((param,value));}
-            else if(field.Length>0)throw new ArgumentException("Unknown search field: "+field);
+            else if (column != null)
+            {
+                clause = $"s.{column} = {param} COLLATE NOCASE";
+                args.Add((param, value));
+            }
+            else if (field == "pack")
+            {
+                clause = $"instr(lower(s.relative),lower({param})) > 0";
+                args.Add((param, value));
+            }
+            else if (field.Length > 0)
+                throw new ArgumentException("Unknown search field: " + field);
             else
             {
-                clause=$"s.rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH {param})";
-                bool prefix=value.EndsWith('*');args.Add((param,"\""+value.TrimEnd('*').Replace("\"","\"\"")+"\""+(prefix?"*":"")));
+                clause =
+                    $"s.rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH {param})";
+                bool prefix = value.EndsWith('*');
+                args.Add(
+                    (
+                        param,
+                        "\"" + value.TrimEnd('*').Replace("\"", "\"\"") + "\"" + (prefix ? "*" : "")
+                    )
+                );
             }
-            where.Add(not?$"NOT ({clause})":clause);
+
+            where.Add(not ? $"NOT ({clause})" : clause);
         }
-        return Read("SELECT s.body,o.body FROM samples s LEFT JOIN overrides o ON s.id=o.id"+(where.Count>0?" WHERE "+string.Join(" AND ",where):"")+" ORDER BY "+order,args.ToArray());
+
+        return Read(
+            "SELECT s.body,o.body FROM samples s LEFT JOIN overrides o ON s.id=o.id"
+                + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
+                + " ORDER BY "
+                + order,
+            args.ToArray()
+        );
     }
+
     public static void ValidateSnapshot(string path)
     {
-        using var conn=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path,Mode=SqliteOpenMode.ReadOnly,Pooling=false}.ToString());
-        conn.Open(); using var c=conn.CreateCommand(); c.CommandText="PRAGMA user_version";
-        if(Convert.ToInt32(c.ExecuteScalar(),CultureInfo.InvariantCulture)!=1)throw new IOException("Not a supported SampleLib snapshot");
-        c.CommandText="PRAGMA quick_check"; if((string?)c.ExecuteScalar()!="ok")throw new IOException("Snapshot integrity check failed");
-        c.CommandText="SELECT count(*) FROM samples"; _=c.ExecuteScalar();
-        c.CommandText="SELECT count(*) FROM libraries"; _=c.ExecuteScalar();
+        using var conn = new SqliteConnection(
+            new SqliteConnectionStringBuilder
+            {
+                DataSource = path,
+                Mode = SqliteOpenMode.ReadOnly,
+                Pooling = false,
+            }.ToString()
+        );
+
+        conn.Open();
+        using var c = conn.CreateCommand();
+        c.CommandText = "PRAGMA user_version";
+        if (Convert.ToInt32(c.ExecuteScalar(), CultureInfo.InvariantCulture) != 1)
+            throw new IOException("Not a supported SampleLib snapshot");
+
+        c.CommandText = "PRAGMA quick_check";
+        if ((string?)c.ExecuteScalar() != "ok")
+            throw new IOException("Snapshot integrity check failed");
+
+        c.CommandText = "SELECT count(*) FROM samples";
+        _ = c.ExecuteScalar();
+        c.CommandText = "SELECT count(*) FROM libraries";
+        _ = c.ExecuteScalar();
     }
-    public long Count()=>Convert.ToInt64(Scalar("SELECT count(*) FROM samples"),CultureInfo.InvariantCulture);
-    public string? Converted(string key)=>Scalar("SELECT output FROM conversions WHERE signature=$k",("$k",key)) as string;
-    public void Converted(string key,string output)=>Execute("INSERT OR REPLACE INTO conversions VALUES($k,$o,$d)",("$k",key),("$o",output),("$d",DateTime.UtcNow.ToString("O")));
+
+    public long Count() =>
+        Convert.ToInt64(Scalar("SELECT count(*) FROM samples"), CultureInfo.InvariantCulture);
+
+    public string? Converted(string key) =>
+        Scalar("SELECT output FROM conversions WHERE signature=$k", ("$k", key)) as string;
+
+    public void Converted(string key, string output) =>
+        Execute(
+            "INSERT OR REPLACE INTO conversions VALUES($k,$o,$d)",
+            ("$k", key),
+            ("$o", output),
+            ("$d", DateTime.UtcNow.ToString("O"))
+        );
+
     public void Export(string path)
     {
-        if(File.Exists(path))throw new IOException("Backup already exists");
+        if (File.Exists(path))
+            throw new IOException("Backup already exists");
+
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        using var dst=new SqliteConnection(new SqliteConnectionStringBuilder{DataSource=path,Pooling=false}.ToString());dst.Open();db.BackupDatabase(dst);
+
+        using var dst = new SqliteConnection(
+            new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString()
+        );
+        dst.Open();
+        db.BackupDatabase(dst);
     }
-    public void Dispose()=>db.Dispose();
+
+    public void Dispose() => db.Dispose();
 }
