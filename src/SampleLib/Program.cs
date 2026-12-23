@@ -1,0 +1,267 @@
+using System.Globalization;
+using System.Text.Json;
+using SampleLib;
+
+return await Cli.Run(args);
+
+internal sealed class Arguments
+{
+    private static readonly HashSet<string> Flags = new(StringComparer.Ordinal) {"json","local","offline","fast","force","dry-run","portable","no-fallback","all","clear","patches","help","recursive","instruments","replace","verbose"};
+    public List<string> Pos {get;}=[];
+    private readonly Dictionary<string,string> options=new(StringComparer.Ordinal);
+    public Arguments(string[] args)
+    {
+        for(int i=0;i<args.Length;i++)
+        {
+            var arg=args[i];if(arg=="--"){Pos.AddRange(args[(i+1)..]);break;}
+            if(!arg.StartsWith("--")){Pos.Add(arg);continue;}
+            var pair=arg[2..].Split('=',2);string key=pair[0];
+            if(options.ContainsKey(key))throw new ArgumentException("Repeated option: "+key);
+            if(pair.Length==2)options[key]=pair[1];
+            else if(Flags.Contains(key))options[key]="true";
+            else if(i+1<args.Length&&!args[i+1].StartsWith("--"))options[key]=args[++i];
+            else throw new ArgumentException("Option requires a value: "+arg);
+        }
+    }
+    public string? Opt(string name)=>options.GetValueOrDefault(name);
+    public bool Has(string name)=>options.ContainsKey(name);
+    public string Req(string name)=>Opt(name)??throw new ArgumentException("Required option --"+name);
+    public string At(int index)=>Pos.Count>index?Pos[index]:throw new ArgumentException("Missing command argument; see samplib help");
+    public int Int(string name,int fallback)=>Opt(name) is {} s?int.Parse(s,CultureInfo.InvariantCulture):fallback;
+    public void Validate(params string[] permitted)
+    {
+        var allowed=permitted.Concat(["home","json","help"]).ToHashSet();
+        var bad=options.Keys.FirstOrDefault(k=>!allowed.Contains(k));
+        if(bad!=null)throw new ArgumentException("Unknown option --"+bad);
+    }
+}
+internal static class Cli
+{
+    private const string Help="""
+    samplib — personal sample catalogue and instrument builder
+    Options: --home DIR (or SAMPLIB_HOME), --json
+    init
+    doctor
+    config set converter|output|middle-c-octave VALUE
+    library add ID [--name NAME] [--source URL] [--root DIR]
+    library map ID DIR [--prefix RELATIVE_PATH]
+    library list
+    library unmap ID DIR [--prefix RELATIVE_PATH]
+    scan [ID] [--fast] [--force]
+    search [QUERY] [--local|--offline] [--patches] [--limit N] [--instruments]
+    sample show ID
+    sample set ID FIELD VALUE [--clear]
+    rule add REGEX [--type TYPE] [--instrument NAME] [--tag TAG] [--name REPLACEMENT] [--group GROUP]
+    rule list
+    discover [QUERY] [--local] [--limit N]
+    instrument show ID
+    instrument build FILE_OR_FOLDER... | --candidate ID | --query QUERY
+        [--name NAME] [--mapping auto|pitched|kit] [--start-note MIDI]
+        [--output DIR] [--portable] [--dry-run]
+    convert [FOLDER] [--query QUERY] [--candidate ID] [--output DIR]
+        [--format sfz] [--recursive] [--portable] [--no-fallback] [--dry-run]
+    rename plan [QUERY] [--output FILE]
+    rename apply PLAN   (logical names only; never touches audio files)
+    catalog stats
+    catalog export FILE
+    catalog import FILE [--replace]
+    Search: flute type:oneshot -distorted bpm:90..125 duration:>=1
+      fields: type,library,pack,instrument,key,kind,note,bpm,duration,channels
+      quote phrases, use trailing * for prefix matching; terms are ANDed.
+    """;
+    public static async Task<int> Run(string[] input)
+    {
+        try
+        {
+            var a=new Arguments(input);
+            if(a.Pos.Count==0||a.Pos[0]=="help"||a.Has("help")){Console.WriteLine(Help);return 0;}
+            var home=Path.GetFullPath(a.Opt("home")??Environment.GetEnvironmentVariable("SAMPLIB_HOME")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"samplib"));
+            Directory.CreateDirectory(home);
+            var configPath=Path.Combine(home,"config.json");var dbPath=Path.Combine(home,"catalog.db");
+            var settings=File.Exists(configPath)?JsonSerializer.Deserialize<Settings>(File.ReadAllText(configPath),Util.Json)??new():new Settings();
+            void Save()=>Util.Save(configPath,settings);
+            void Print(object o)=>Console.WriteLine(JsonSerializer.Serialize(o,Util.Json));
+            var locations=new Locations(settings);
+            int Limit()=>a.Int("limit",100) is var n && n>=0?n:throw new ArgumentException("Limit must be nonnegative");
+            IEnumerable<Sample> Resolve(IEnumerable<Sample> source)=>source.Select(locations.Resolve);
+            bool MatchLocal(Sample s)=>!a.Has("local")||s.Resolved!=null;
+            if(a.Pos[0]=="catalog"&&a.At(1)=="import")
+            {
+                a.Validate("replace"); var file=Path.GetFullPath(a.At(2));
+                if(file==dbPath)throw new ArgumentException("Source and destination identical");
+                if(!File.Exists(file))throw new IOException("Snapshot not found");
+                if(File.Exists(dbPath)&&!a.Has("replace"))throw new IOException("Existing catalogue; back it up and use --replace explicitly");
+                // Open staged copy, schema-check, then atomically replace. No live database files are copied.
+                var temp=dbPath+".import-"+Guid.NewGuid().ToString("N");
+                try
+                {
+                    File.Copy(file,temp);Catalog.ValidateSnapshot(temp);
+                    if(File.Exists(dbPath+"-wal")||File.Exists(dbPath+"-journal"))throw new IOException("Database appears in use; close other instances");
+                    File.Move(temp,dbPath,true);
+                }
+                finally{if(File.Exists(temp))File.Delete(temp);}
+                Print(new{imported=file});return 0;
+            }
+            using var catalog=new Catalog(dbPath);
+            IEnumerable<Sample> Search(string q,bool patches=false)=>Resolve(catalog.Search(q,patches));
+            List<Candidate> Candidates(string query)
+            {
+                var candidates=Instruments.Discover(catalog.Search("",true));
+                if(query.Length>0)
+                {
+                    var hits=catalog.Search(query,true).Select(s=>s.Id).ToHashSet();
+                    candidates=candidates.Where(c=>c.Samples.Concat(c.Patches).Any(s=>hits.Contains(s.Id))).ToList();
+                }
+                return candidates.Select(c=>c with { Samples=Resolve(c.Samples).ToList(), Patches=Resolve(c.Patches).ToList() }).ToList();
+            }
+            Candidate FindCandidate(string id)
+            {
+                var list=Candidates("").Where(c=>c.Id.StartsWith(id,StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+                return list.Count==1?list[0]:throw new ArgumentException("Candidate ID unknown or ambiguous");
+            }
+            List<Sample> FromPaths(IEnumerable<string> paths)
+            {
+                var result=new List<Sample>();
+                foreach(var path in paths.Select(Path.GetFullPath))
+                {
+                    if(Directory.Exists(path))
+                    {
+                        foreach(var f in Util.Walk(path).Where(f=>Metadata.AudioExtensions.Contains(Path.GetExtension(f))||Metadata.PatchFormats.ContainsKey(Path.GetExtension(f))))
+                            result.Add(Metadata.Describe("adhoc-"+Util.Id(path)[..12],Util.Rel(Path.GetRelativePath(path,f)),f,settings,true));
+                    }
+                    else if(File.Exists(path)&&(Metadata.AudioExtensions.Contains(Path.GetExtension(path))||Metadata.PatchFormats.ContainsKey(Path.GetExtension(path))))
+                        result.Add(Metadata.Describe("adhoc-"+Util.Id(Path.GetDirectoryName(path)!)[..12],Path.GetFileName(path),path,settings,true));
+                    else throw new IOException("Not a supported file or folder: "+path);
+                }
+                return result.DistinctBy(x=>x.Resolved).ToList();
+            }
+            void ShowSamples(IEnumerable<Sample> source)
+            {
+                var rows=source.Take(Limit()).ToList();
+                if(a.Has("json"))Print(rows);
+                else foreach(var s in rows)Console.WriteLine($"{s.Id[..12]}\t{(s.Resolved!=null?"local":"offline")}\t{s.Type}\t{s.Note?.ToString()??"-"}\t{s.Name}\t{s.Library}:{s.Relative}");
+            }
+            bool CandidateLocal(Candidate c)=>c.Samples.Count>0?c.Available==c.Samples.Count:c.Patches.Any(p=>p.Resolved!=null);
+            void ShowCandidates(IEnumerable<Candidate> source)
+            {
+                var rows=source.Where(c=>!a.Has("local")||CandidateLocal(c)).Take(Limit()).ToList();
+                if(a.Has("json"))Print(rows);else foreach(var c in rows)Console.WriteLine($"{c.Id[..12]}\t{c.Mode}\t{c.Confidence}\t{c.Available}/{c.Samples.Count}\t{c.Patches.Count} patches\t{c.Name}\t{c.Library}");
+            }
+            string Output()=>Path.GetFullPath(a.Opt("output")??settings.Output??Path.Combine(home,"instruments"));
+            switch(a.Pos[0])
+            {
+                case "init":
+                    a.Validate();if(!File.Exists(configPath))Save();Print(new{home,configPath,dbPath});return 0;
+                case "doctor":
+                    a.Validate();
+                    Print(new{home,dbPath,converter=settings.Converter,converterOnPath=File.Exists(settings.Converter)||(Environment.GetEnvironmentVariable("PATH")??"").Split(Path.PathSeparator).Any(p=>File.Exists(Path.Combine(p,settings.Converter))),roots=settings.Roots.Select(r=>new{r.Library,r.Path,r.Prefix,available=Directory.Exists(r.Path)})});return 0;
+                case "config":
+                    a.Validate();if(a.At(1)!="set")throw new ArgumentException("Unknown config verb");
+                    switch(a.At(2)){case "converter":settings.Converter=a.At(3);break;case "output":settings.Output=Path.GetFullPath(a.At(3));break;case "middle-c-octave":settings.MiddleCOctave=int.Parse(a.At(3),CultureInfo.InvariantCulture);break;default:throw new ArgumentException("Unknown setting");}
+                    Save();Print(settings);return 0;
+                case "library":
+                    switch(a.At(1))
+                    {
+                        case "add":
+                            a.Validate("root","name","source");
+                            var id=a.At(2);if(Util.Slug(id)!=id||id.Length==0)throw new ArgumentException("Use a lowercase library ID, e.g. loopmasters");
+                            catalog.AddLibrary(new(id,a.Opt("name")??id,a.Opt("source")));
+                            if(a.Opt("root") is {} root){var map=new RootMap(id,Path.GetFullPath(root));if(!settings.Roots.Contains(map))settings.Roots.Add(map);Save();}
+                            Print(new{library=id});return 0;
+                        case "map":
+                            a.Validate("prefix");
+                            if(!catalog.LibraryExists(a.At(2)))throw new ArgumentException("Unknown library");
+                            var mapping=new RootMap(a.At(2),Path.GetFullPath(a.At(3)),Util.SafeRel(a.Opt("prefix")??""));if(!settings.Roots.Contains(mapping))settings.Roots.Add(mapping);Save();Print(mapping);return 0;
+                        case "unmap":
+                            a.Validate("prefix");var removed=settings.Roots.RemoveAll(r=>r==new RootMap(a.At(2),Path.GetFullPath(a.At(3)),Util.SafeRel(a.Opt("prefix")??"")));Save();Print(new{removed});return 0;
+                        case "list":
+                            a.Validate();Print(catalog.Libraries().Select(l=>new{library=l,roots=settings.Roots.Where(r=>r.Library==l.Id)}));return 0;
+                        default:throw new ArgumentException("Unknown library verb");
+                    }
+                case "scan":
+                    a.Validate("fast","force");
+                    var lib=a.Pos.ElementAtOrDefault(1);
+                    if(lib!=null&&!catalog.LibraryExists(lib))throw new ArgumentException("Unknown library");
+                    var scan=Scanner.Scan(catalog,settings,lib,!a.Has("fast"),a.Has("force"));Print(scan);return scan.Errors>0?2:0;
+                case "search":
+                    a.Validate("local","offline","limit","patches","instruments");
+                    if(a.Has("local")&&a.Has("offline"))throw new ArgumentException("Choose --local or --offline");
+                    var query=string.Join(" ",a.Pos.Skip(1));
+                    if(a.Has("instruments"))ShowCandidates(Candidates(query).Where(c=>!a.Has("offline")||!CandidateLocal(c)));
+                    else ShowSamples(Search(query,a.Has("patches")).Where(s=>MatchLocal(s)&&(!a.Has("offline")||s.Resolved==null)));
+                    return 0;
+                case "sample":
+                    switch(a.At(1))
+                    {
+                        case "show":a.Validate();Print(locations.Resolve(catalog.Get(a.At(2))));return 0;
+                        case "set":
+                            a.Validate("clear");catalog.Set(a.At(2),a.At(3),a.Has("clear")?"":a.At(4),a.Has("clear"));Print(locations.Resolve(catalog.Get(a.At(2))));return 0;
+                        default:throw new ArgumentException("Unknown sample verb");
+                    }
+                case "rule":
+                    switch(a.At(1))
+                    {
+                        case "add":
+                            a.Validate("type","instrument","tag","name","group");_ = new System.Text.RegularExpressions.Regex(a.At(2));
+                            var rule=new Rule(a.At(2),a.Opt("type"),a.Opt("instrument"),a.Opt("tag"),a.Opt("name"),a.Opt("group"));
+                            if(rule.Type!=null&&!new[]{"oneshot","loop","unknown","fx"}.Contains(rule.Type))throw new ArgumentException("Invalid type");
+                            settings.Rules.Add(rule);Save();Print(rule);return 0;
+                        case "list":a.Validate();Print(settings.Rules);return 0;
+                        default:throw new ArgumentException("Unknown rule verb");
+                    }
+                case "discover":
+                    a.Validate("local","limit");ShowCandidates(Candidates(string.Join(" ",a.Pos.Skip(1))));return 0;
+                case "instrument":
+                    if(a.At(1)=="show"){a.Validate();Print(FindCandidate(a.At(2)));return 0;}
+                    if(a.At(1)!="build")throw new ArgumentException("Unknown instrument verb");
+                    a.Validate("candidate","query","name","mapping","start-note","output","portable","dry-run");
+                    var candidateId=a.Opt("candidate");var candidate=candidateId!=null?FindCandidate(candidateId):null;
+                    var inputs=a.Pos.Skip(2).ToList();
+                    if((candidate!=null?1:0)+(a.Has("query")?1:0)+(inputs.Count>0?1:0)!=1)throw new ArgumentException("Select one input: paths, query or candidate");
+                    var selected=candidate?.Samples??(a.Opt("query") is {} q?Search(q).ToList():FromPaths(inputs).Where(s=>s.Kind=="audio").ToList());
+                    if(selected.Any(s=>s.Type=="loop")&&!a.Has("mapping"))throw new ArgumentException("Selection contains loops; explicitly choose mapping");
+                    string name=a.Opt("name")??candidate?.Name??(inputs.Count==1?Path.GetFileNameWithoutExtension(Path.TrimEndingDirectorySeparator(inputs[0])):"Custom Instrument");
+                    string mode=a.Opt("mapping")??(candidate?.Mode=="kit"?"kit":"auto");
+                    if(mode=="auto"&&selected.All(s=>s.Note!=null)&&selected.Select(s=>s.Stem).Distinct().Count()>1)throw new ArgumentException("Selection contains different instrument groups; use --mapping pitched to combine explicitly");
+                    var regions=Instruments.Map(selected,mode,a.Int("start-note",36));
+                    var sfz=Instruments.Write(name,regions,Output(),a.Has("portable"),a.Has("dry-run"));
+                    Print(new{status=a.Has("dry-run")?"planned":"built",output=sfz,regions});return 0;
+                case "convert":
+                    a.Validate("candidate","query","output","portable","dry-run","no-fallback","recursive","format");
+                    if(a.Opt("format") is {} format && format!="sfz")throw new ArgumentException("Only SFZ output is implemented");
+                    if((a.Has("candidate")?1:0)+(a.Has("query")?1:0)+(a.Pos.Count>1?1:0)>1)throw new ArgumentException("Select one input");
+                    var convertCandidates=a.Has("candidate")?[FindCandidate(a.Req("candidate"))]:a.Pos.Count>1?Instruments.Discover(FromPaths(a.Pos.Skip(1))):Candidates(a.Opt("query")??"");
+                    if(convertCandidates.Count==0)throw new ArgumentException("No instrument candidates");
+                    var conversions=new List<ConversionResult>();
+                    foreach(var c in convertCandidates)conversions.Add(await Conversion.Run(c,settings,catalog,Output(),a.Has("dry-run"),!a.Has("no-fallback"),a.Has("portable")));
+                    Print(conversions);return conversions.Any(c=>c.Status=="failed")?2:0;
+                case "rename":
+                    switch(a.At(1))
+                    {
+                        case "plan":
+                            a.Validate("output");
+                            var plan=Search(string.Join(" ",a.Pos.Skip(2))).Where(s=>s.Type=="oneshot"&&s.Note!=null).Select(s=>new RenameEntry(s.Id,s.Name,LogicalName(s))).Where(e=>e.Old!=e.New).ToList();
+                            if(a.Opt("output") is {} planFile)Util.Save(planFile,plan);Print(plan);return 0;
+                        case "apply":
+                            a.Validate();
+                            var entries=JsonSerializer.Deserialize<List<RenameEntry>>(File.ReadAllText(a.At(2)),Util.Json)??[];
+                            foreach(var e in entries)if(catalog.Get(e.Id).Name!=e.Old)throw new ArgumentException("Stale plan for "+e.Id);
+                            foreach(var e in entries)catalog.Set(e.Id,"name",e.New,false);
+                            Print(new{updated=entries.Count,physicalFilesChanged=0});return 0;
+                        default:throw new ArgumentException("Unknown rename verb");
+                    }
+                case "catalog":
+                    switch(a.At(1))
+                    {
+                        case "stats":a.Validate();Print(new{files=catalog.Count(),libraries=catalog.Libraries().Count});return 0;
+                        case "export":a.Validate();catalog.Export(a.At(2));Print(new{exported=Path.GetFullPath(a.At(2))});return 0;
+                        default:throw new ArgumentException("Unknown catalogue verb");
+                    }
+                default:throw new ArgumentException("Unknown command: "+a.Pos[0]);
+            }
+        }
+        catch(Exception ex){Console.Error.WriteLine(ex.Message);return 1;}
+    }
+    private static string LogicalName(Sample s)=>$"{s.Stem.Replace('-','_')}_MIDI{s.Note:D3}"+(s.Velocity!=null?$"_V{s.Velocity:D2}":"")+(s.RoundRobin!=null?$"_RR{s.RoundRobin:D2}":"");
+    private sealed record RenameEntry(string Id,string Old,string New);
+}
