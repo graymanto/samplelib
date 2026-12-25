@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for arguments, expected in (
         (["--help"], "Usage: samplib [--home DIR]"),
+        (["help", "discover"], "4. Local samples / total samples (0/0 for a patch-only candidate)"),
+        (["search", "--help"], "6. Library ID and relative path (LIBRARY:PATH)"),
+        (["search", "--help"], "With --instruments, the text output columns are\n1. Candidate ID"),
         (["help", "catalog", "import"], "Usage: samplib catalog import FILE"),
         (["catalog", "--help", "export"], "Usage: samplib catalog export FILE"),
     ):
@@ -133,6 +137,24 @@ print('mock success')
 """)
         fake.chmod(0o755)
         invoke(home,"config","set","converter",fake)
+        doctor=invoke(home,"doctor")
+        assert doctor["converterOnPath"] and pathlib.Path(doctor["converterPath"]).samefile(fake)
+        if sys.platform == "darwin":
+            standard=pathlib.Path("/Applications/ConvertWithMoss.app/Contents/MacOS/ConvertWithMoss")
+            if standard.is_file():
+                env={**os.environ,"PATH":os.defpath}
+                dotnet=shutil.which(APP[0])
+                command=[dotnet or APP[0],*APP[1:],"--home",str(base/"default converter"),"--json","doctor"]
+                doctor=json.loads(subprocess.check_output(command,env=env,text=True))
+                assert doctor["converterOnPath"] and pathlib.Path(doctor["converterPath"]).samefile(standard)
+            bundle=base/"Custom ConvertWithMoss.app"
+            launcher=bundle/"Contents"/"MacOS"/"ConvertWithMoss"
+            launcher.parent.mkdir(parents=True)
+            fake.rename(launcher)
+            fake=launcher
+            invoke(home,"config","set","converter",bundle)
+            doctor=invoke(home,"doctor")
+            assert doctor["converterOnPath"] and pathlib.Path(doctor["converterPath"]).samefile(launcher)
         piano=root/"Piano"
         wav(piano/"Samples"/"Piano_C4.wav");wav(piano/"Samples"/"Piano_F4.wav")
         (piano/"Kontakt").mkdir();(piano/"Kontakt"/"Piano.nki").write_bytes(b"dummy")

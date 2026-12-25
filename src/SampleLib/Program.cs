@@ -90,6 +90,16 @@ internal sealed class Arguments
 
 internal static class Cli
 {
+    private const string CandidateColumns = """
+        1. Candidate ID (first 12 characters, usable with instrument show)
+        2. Mode (patch, pitched, or kit)
+        3. Confidence (heuristic grouping confidence: low, medium, or high)
+        4. Local samples / total samples (0/0 for a patch-only candidate)
+        5. Patch count (number of catalogue patches in the candidate)
+        6. Candidate name
+        7. Library ID
+        """;
+
     private static readonly (string Command, string Arguments, string Description)[] HelpEntries =
     [
         ("help", "[COMMAND [VERB]]", "Show help for SampleLib or a specific command."),
@@ -125,7 +135,19 @@ internal static class Cli
             Terms are ANDed. Quote phrases, prefix exclusions with -, and use trailing * for prefix matching.
             Fields include type, library, pack, instrument, key, kind, note, bpm, duration, and channels.
             Example query: flute type:oneshot -distorted bpm:90..125 duration:>=1
+
+            Text output columns, left to right
+            1. Record ID (first 12 characters, usable with sample show)
+            2. Availability (local or offline)
+            3. Type (catalogue classification)
+            4. MIDI root note (- when unknown)
+            5. Logical name
+            6. Library ID and relative path (LIBRARY:PATH)
+
+            With --instruments, the text output columns are
             """
+                + "\n"
+                + CandidateColumns
         ),
         (
             "sample show",
@@ -146,7 +168,13 @@ internal static class Cli
         (
             "discover",
             "[QUERY] [--local] [--limit N]",
-            "Find instrument candidates in the catalogue."
+            """
+            Find instrument candidates in the catalogue.
+
+            Text output columns, left to right
+            """
+                + "\n"
+                + CandidateColumns
         ),
         ("instrument show", "ID", "Show a candidate's samples and patches."),
         (
@@ -457,16 +485,15 @@ internal static class Cli
                     return 0;
                 case "doctor":
                     a.Validate();
+                    var converterPath = Conversion.ResolveConverter(settings.Converter);
                     Print(
                         new
                         {
                             home,
                             dbPath,
                             converter = settings.Converter,
-                            converterOnPath = File.Exists(settings.Converter)
-                                || (Environment.GetEnvironmentVariable("PATH") ?? "")
-                                    .Split(Path.PathSeparator)
-                                    .Any(p => File.Exists(Path.Combine(p, settings.Converter))),
+                            converterOnPath = converterPath != null,
+                            converterPath,
                             roots = settings.Roots.Select(r => new
                             {
                                 r.Library,

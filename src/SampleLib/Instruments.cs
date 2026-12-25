@@ -330,6 +330,46 @@ public sealed record ConversionResult(
 
 public static class Conversion
 {
+    private const string MacLauncher = "Contents/MacOS/ConvertWithMoss";
+
+    public static string? ResolveConverter(string configured)
+    {
+        if (string.IsNullOrWhiteSpace(configured))
+            return null;
+
+        if (
+            OperatingSystem.IsMacOS()
+            && configured.EndsWith(".app", StringComparison.OrdinalIgnoreCase)
+        )
+            configured = Path.Combine(configured, MacLauncher);
+
+        if (Path.IsPathRooted(configured) || Path.GetFileName(configured) != configured)
+            return File.Exists(configured) ? Path.GetFullPath(configured) : null;
+
+        foreach (
+            var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(
+                Path.PathSeparator,
+                StringSplitOptions.RemoveEmptyEntries
+            )
+        )
+        {
+            var path = Path.Combine(directory, configured);
+
+            if (File.Exists(path))
+                return Path.GetFullPath(path);
+        }
+
+        if (OperatingSystem.IsMacOS() && configured == "ConvertWithMoss")
+        {
+            var path = Path.Combine("/Applications/ConvertWithMoss.app", MacLauncher);
+
+            if (File.Exists(path))
+                return path;
+        }
+
+        return null;
+    }
+
     private static void ValidateConverted(string sfz, string stage)
     {
         var text = File.ReadAllText(sfz);
@@ -472,6 +512,8 @@ public static class Conversion
                 ]
             );
 
+        var converter = ResolveConverter(settings.Converter);
+
         foreach (var patch in candidate.Patches.OrderBy(Instruments.Priority))
         {
             if (patch.Resolved == null)
@@ -488,6 +530,12 @@ public static class Conversion
                 continue;
             }
 
+            if (converter == null)
+            {
+                messages.Add("Converter not found: " + settings.Converter);
+                break;
+            }
+
             var stage = Path.Combine(Path.GetTempPath(), "samplib-" + Guid.NewGuid().ToString("N"));
 
             Directory.CreateDirectory(stage);
@@ -497,7 +545,7 @@ public static class Conversion
             try
             {
                 // Converter operates on directories. Preserve original patch context; select only an unambiguous output.
-                var psi = new ProcessStartInfo(settings.Converter)
+                var psi = new ProcessStartInfo(converter)
                 {
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,

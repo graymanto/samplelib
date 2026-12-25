@@ -192,10 +192,9 @@ A referenced export may need regeneration when moving to another host.
 ## Bulk patch conversion
 
 Install [ConvertWithMoss](https://mossgrabers.de/Software/ConvertWithMoss/ConvertWithMoss.html)
-separately (not bundled) and set the path if it is not on PATH:
+separately, then use `samplib doctor` to check which executable SampleLib found:
 
 ```sh
-samplib config set converter "/path/to/ConvertWithMoss"
 samplib config set output "$HOME/Samples/Generated"
 samplib doctor
 samplib convert "/samples/Vintage Synths" --dry-run
@@ -204,8 +203,11 @@ samplib convert --query "flute" --dry-run
 samplib convert --candidate CANDIDATE_ID --no-fallback
 ```
 
-Windows uses ConvertWithMossCLI.exe by default. macOS may require using the
-actual executable inside its app bundle; see the converter manual.
+Windows looks for `ConvertWithMossCLI.exe` on PATH. macOS looks for
+`ConvertWithMoss` on PATH, then checks `/Applications/ConvertWithMoss.app`.
+Use `samplib config set converter PATH` to override discovery with an executable
+path or, on macOS, a path to the ConvertWithMoss `.app` bundle.
+`samplib doctor` reports the resolved executable in `converterPath`.
 
 The ad hoc folder input works without indexing; conversion is recursive by
 default. Candidates try SFZ first, then Kontakt, EXS24, DecentSampler,
@@ -260,6 +262,7 @@ Setup restores the NuGet dependencies and CSharpier.
 
 The Python smoke tests create synthetic WAV files and a fake converter (POSIX).
 The .NET 11 scripts and bundle were exercised on Apple Silicon macOS.
-Windows publishing, real ConvertWithMoss, and MSoundFactory playback remain
+The standard macOS ConvertWithMoss bundle was tested with a synthetic SFZ.
+Other real patch formats, Windows publishing, and MSoundFactory playback remain
 untested. No real sample content is bundled.
 See docs/ROADMAP.md and AGENTS.md for the next development increments.
