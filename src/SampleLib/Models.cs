@@ -37,7 +37,11 @@ public sealed record AudioInfo(
     long? LoopStart = null,
     long? LoopEnd = null,
     string? Embedded = null,
-    bool? LoopEnabled = null
+    bool? LoopEnabled = null,
+    double? AcidTempo = null,
+    int? AcidBeats = null,
+    bool? AcidOneShot = null,
+    double? Pitch = null
 );
 
 public sealed record Sample(
@@ -70,7 +74,9 @@ public sealed record Candidate(
     string Mode,
     string Confidence,
     List<Sample> Samples,
-    List<Sample> Patches
+    List<Sample> Patches,
+    string Layout = "keys",
+    List<string>? Notes = null
 )
 {
     public int Available => Samples.Count(x => x.Resolved != null);
@@ -106,7 +112,9 @@ public static class Util
         var normalized = Rel(text);
         if (
             Path.IsPathRooted(text)
-            || text.Contains(':')
+            // ':' is a legal filename character on macOS/Linux; on Windows it names a
+            // drive or an alternate data stream.
+            || (OperatingSystem.IsWindows() && text.Contains(':'))
             || normalized.Split('/').Any(x => x is ".." or ".")
         )
             throw new ArgumentException("Invalid relative path: " + text);
@@ -124,7 +132,7 @@ public static class Util
 
     public static string Tokenize(string value) =>
         Regex
-            .Replace(Regex.Replace(value, @"(?<=[a-z])(?=[A-Z])", " "), @"[^\p{L}\p{N}]+", " ")
+            .Replace(Regex.Replace(value, @"(?<=[a-z])(?=[A-Z])", " "), @"[^\p{L}\p{N}#]+|(?<![A-Ga-g])#", " ")
             .Trim();
 
     public static void Save<T>(string path, T value)

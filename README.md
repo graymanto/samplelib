@@ -92,9 +92,12 @@ samplib search "flute" --instruments
 samplib search "type:unknown" --limit 500
 ```
 
-Free words are ANDed, a leading minus excludes, trailing * matches prefixes.
-Use quoted phrases within the query string. Fields: type, library, pack (path
-substring), instrument, key, kind, note (MIDI number), bpm, duration (seconds),
+Free words are ANDed and a leading minus excludes. Every word matches as a
+prefix of a stemmed word, so `hindustan` finds "Hindustani" and `strings` finds
+"String"; words of three or more letters also match inside sample names.
+Underscores, hyphens and camelCase split words, so `XRC string` finds
+`XRC_Ab_Dilruba_String_01`. Use quoted phrases within the query string.
+Fields: type, library, pack (path substring), instrument (or sound), key, kind, note (MIDI number), bpm, duration (seconds),
 channels. Numeric fields accept ranges and comparison operators. Unknown fields
 are errors. Search results include only audio by default; `--patches` includes
 sampler patches as well. Default display limit is 100; use `--limit N`.
@@ -104,6 +107,24 @@ and `--offline` check current file existence via the local mappings, not stale
 availability state. Cloud placeholders may appear to exist despite not being
 downloaded; provider-specific hydration checks are future work. Unknown metadata
 does not match numeric filters. The CLI returns full sample objects in JSON.
+
+### Filters, folders and generated kits
+
+```sh
+samplib facets [QUERY] [--local] [--limit N]   # sound, type, key, bpm and pack values with counts
+samplib kit tree [QUERY] [--local]             # folders of drum hits; complete marks a whole kit
+samplib kit folders [QUERY] [--local]          # complete kit folders as candidates
+samplib kit random [QUERY] [--library ID --folder PATH] [--seed N]
+samplib jam [QUERY] [--bpm N|A..B] [--key "A minor"] [--seed N]
+```
+
+Each facet value carries the search token that selects it, e.g.
+`key:"F minor"` or `bpm:123.5..124.5`, for autocomplete in a front end.
+`kit tree` reports whole folders even when a query matched only some of their
+hits. `kit random --folder` picks a kit from that folder and everything below it.
+
+Loop names that put a bare note after the tempo ("XRC 110 Db Harmonium Keys")
+are read as that major key.
 
 ## Fix metadata and create naming rules
 
@@ -143,7 +164,17 @@ rules array separately when moving to another machine.
 
 The parser uses filename root notes, explicit velocity/RR/BPM tokens, nearest
 classification evidence (filename, WAV embedded text, nearest directory), and
-WAV RIFF fmt/data/smpl/inst plus textual tag chunks. Duration is not a classifier.
+WAV RIFF fmt/data/smpl/inst/acid plus textual tag chunks. Duration is not a classifier.
+Tempo comes from, in order: `120bpm`/`bpm120` in the filename or a folder, the ACID
+chunk tempo, a bare 60–200 number in the filename when the length is a whole number
+of beats (or it is the only such number on a loop), and an embedded `Tempo 120` label
+that fits the length. One-shots never get a bare-number tempo. Without a one-shot or
+loop token, the ACID one-shot flag or beat count decides; failing that, a named drum
+hit (kick, snare, clap, hat, cymbal, tom, percussion) of up to 2.5 s is a one-shot.
+Instruments are normalized to one canonical name (`hat` for hi hat/hihat/HH, `kick`
+for bass drum/BD, and so on), searching the filename first, then embedded text, then
+folders from the nearest outwards. A WAV root on an unpitched drum is ignored, as
+sample editors often write a default of 60; it stays visible under `audio.root`.
 Other audio formats are catalogued by filename without header decoding in v0.1.
 C4=MIDI 60 by default; set `samplib config set middle-c-octave 3` if appropriate
 for your collection, then rescan. Known WAV root metadata takes precedence.

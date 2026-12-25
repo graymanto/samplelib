@@ -13,6 +13,10 @@ public static class Instruments
         "nki",
         "exs",
         "exs24",
+        "nnxt",
+        "nn-xt",
+        "reason",
+        "logic",
         "halion",
         "sfz",
         "soundfont",
@@ -28,96 +32,115 @@ public static class Instruments
         "multisamples",
     };
 
-    private static string Scope(string path) =>
+    public static string Scope(string path) =>
         string.Join("/", Util.Parent(path).Split('/').Where(x => !FormatFolders.Contains(x)));
 
-    public static List<Candidate> Discover(IEnumerable<Sample> samples)
+    // Buildable instruments only: prepared sampler patches, and one-shots of one sound recorded
+    // at two or more known pitches. Banks of drum hits are kits, offered by Kits.Folders.
+    public static List<Candidate> Discover(
+        IEnumerable<Sample> samples,
+        IReadOnlyDictionary<string, PatchMap>? maps = null
+    )
     {
         var rows = samples.ToList();
-        var groups = rows.GroupBy(s => (s.Library, Scope(s.Relative), Stem: s.Stem));
+        var byId = rows.GroupBy(x => x.Id).ToDictionary(g => g.Key, g => g.First());
         var result = new List<Candidate>();
 
-        foreach (var group in groups)
+        foreach (var group in rows.GroupBy(s => (s.Library, Scope: Scope(s.Relative), s.Stem)))
         {
-            var audio = group
-                .Where(x => x.Kind == "audio" && x.Type != "loop")
-                .OrderBy(x => x.Relative, StringComparer.Ordinal)
-                .ToList();
+            var id = Util.Id(group.Key.Library + "\n" + group.Key.Scope + "\n" + group.Key.Stem);
             var patches = group.Where(x => x.Kind == "patch").OrderBy(x => Priority(x)).ToList();
-            var notes = audio.Where(x => x.Note != null).Select(x => x.Note).Distinct().Count();
-            if (patches.Count == 0 && (audio.Count < 2 || notes < 2))
-                continue;
 
-            if (
-                patches
-                    .GroupBy(p => Path.GetExtension(p.Relative), StringComparer.OrdinalIgnoreCase)
-                    .Any(g => g.Count() > 1)
-            )
+            if (patches.Count > 0 && maps?.GetValueOrDefault(id) is { Ready: true } map)
             {
-                foreach (var patch in patches)
-                    result.Add(
-                        new(
-                            Util.Id("patch:" + patch.Id),
-                            Path.GetFileNameWithoutExtension(patch.Relative),
-                            patch.Library,
-                            "patch",
-                            "low",
-                            [],
-                            [patch]
-                        )
-                    );
+                var zoneSamples = map
+                    .Zones.Select(z => z.SampleId != null ? byId.GetValueOrDefault(z.SampleId) : Generated(z.Path!))
+                    .ToList();
+                if (zoneSamples.Any(x => x == null))
+                    continue; // A referenced sample left the catalogue; preparation reruns on the next scan.
 
-                if (audio.Count < 2 || notes < 2)
-                    continue;
-
-                patches = [];
+                var source = patches.FirstOrDefault(p => p.Relative == map.Source) ?? patches[0];
+                result.Add(
+                    new(
+                        id,
+                        Path.GetFileNameWithoutExtension(source.Relative),
+                        group.Key.Library,
+                        "patch",
+                        "high",
+                        zoneSamples.DistinctBy(x => x!.Id).ToList()!,
+                        patches,
+                        map.Layout,
+                        map.Notes
+                    )
+                );
+                continue;
             }
 
-            var name =
-                patches.Count > 0
-                    ? Path.GetFileNameWithoutExtension(patches[0].Relative)
-                    : group.Key.Stem.Replace('-', ' ');
-            var id = Util.Id(group.Key.Library + "\n" + group.Key.Item2 + "\n" + group.Key.Stem);
+            var tonal = group
+                .Where(x => x.Kind == "audio" && x.Type != "loop" && x.Note != null && !Metadata.IsUnpitched(x.Instrument))
+                .OrderBy(x => x.Relative, StringComparer.Ordinal)
+                .ToList();
+            var notes = tonal.Select(x => x.Note).Distinct().Count();
+            if (notes < 2 || !Mappable(tonal))
+                continue;
 
             result.Add(
                 new(
                     id,
-                    name,
+                    group.Key.Stem.Replace('-', ' '),
                     group.Key.Library,
-                    patches.Count > 0 ? "patch" : "pitched",
-                    patches.Count > 0 || notes >= 3 ? "high" : "medium",
-                    audio,
+                    "multisample",
+                    notes >= 3 ? "high" : "medium",
+                    tonal,
                     patches
                 )
             );
         }
 
-        // Unpitched, explicitly classified one-shots: offer a bank, not a pitched instrument.
-        foreach (
-            var group in rows.Where(x => x.Kind == "audio" && x.Type == "oneshot" && x.Note == null)
-                .GroupBy(x => (x.Library, Parent: Util.Parent(x.Relative)))
-        )
-        {
-            var items = group.OrderBy(s => s.Relative, StringComparer.Ordinal).ToList();
-            if (items.Count < 2)
-                continue;
-
-            var name = group.Key.Parent.Split('/').LastOrDefault() ?? "One-shots";
-
-            result.Add(
-                new(
-                    Util.Id(group.Key.Library + "\n" + group.Key.Parent + "\nkit"),
-                    name,
-                    group.Key.Library,
-                    "kit",
-                    "medium",
-                    items,
-                    []
-                )
-            );
-        }
-
         return result.OrderBy(x => x.Library).ThenBy(x => x.Name).ToList();
+    }
+
+    // Same checks as the pitched mapping, without touching the files.
+    public static bool Mappable(IEnumerable<Sample> samples) =>
+        samples
+            .GroupBy(x => x.Note)
+            .All(note =>
+                (note.All(x => x.Velocity == null) || note.All(x => x.Velocity != null))
+                && note.GroupBy(x => x.Velocity ?? 0)
+                    .All(layer =>
+                        layer.Count() == 1
+                        || (layer.All(x => x.RoundRobin != null) && layer.Select(x => x.RoundRobin).Distinct().Count() == layer.Count())
+                    )
+            );
+
+    // Audio that exists only as converter output.
+    private static Sample? Generated(string path)
+    {
+        if (!File.Exists(path))
+            return null;
+        var info = new FileInfo(path);
+        return new Sample(
+            Util.Id("generated\n" + path),
+            "generated",
+            path,
+            Util.Tokenize(Path.GetFileNameWithoutExtension(path)),
+            "audio",
+            info.Length,
+            info.LastWriteTimeUtc.Ticks,
+            "oneshot",
+            "",
+            "",
+            null,
+            null,
+            null,
+            null,
+            null,
+            "",
+            0,
+            "generated by patch conversion",
+            new AudioInfo(),
+            path
+        );
     }
 
     public static int Priority(Sample s) =>

@@ -56,43 +56,113 @@ public static class Metadata
         RegexOptions.Compiled
     );
     private static readonly Regex ShotPattern = new(
-        @"(?i)\b(?:one[ _-]?shots?|single[ _-]?(?:hits?|notes?)|multisamples?)\b",
+        @"(?i)\b(?:one[ _-]?shots?|single[ _-]?(?:hits?|notes?|sounds?|shots?|samples?)|multisamples?)\b",
         RegexOptions.Compiled
     );
     private static readonly Regex LoopPattern = new(
         @"(?i)\b(?:loops?|phrases?)\b",
         RegexOptions.Compiled
     );
-    private static readonly string[] Instruments =
+    // Canonical instrument names, most specific first. The first canonical name
+    // matched in the nearest component (file name, embedded text, then folders
+    // from the nearest outwards) wins, so "Bass Drum" is a kick, not a bass.
+    private static readonly (string Name, Regex Pattern)[] Instruments = new (string, string)[]
+        {
+            ("kick", @"kicks?|kick ?drums?|bass ?drums?|bd"),
+            ("snare", @"snares?|sd"),
+            ("clap", @"claps?|hand ?claps?|snaps?"),
+            ("hat", @"hi ?hats?|hihats?|hats?|hh"),
+            ("cymbal", @"cymbals?|crash(?:es)?|rides?|splash(?:es)?"),
+            ("tom", @"toms?"),
+            ("percussion", @"perc(?:ussion)?s?|shakers?|congas?|bongos?|tambourines?|cowbells?|rims?|rimshots?|claves?|woodblocks?|triangles?"),
+            ("drum", @"drums?|drum ?loops?|breaks?|breakbeats?"),
+            ("bass", @"bass(?:es)?|basslines?|sub ?bass|808s?"),
+            ("piano", @"pianos?|rhodes|wurli(?:tzer)?"),
+            ("organ", @"organs?"),
+            ("keys", @"keys"),
+            ("pad", @"pads?"),
+            ("lead", @"leads?"),
+            ("pluck", @"plucks?"),
+            ("synth", @"synths?|stabs?|chords?|arps?"),
+            ("guitar", @"guitars?|gtr"),
+            ("violin", @"violins?"),
+            ("cello", @"cellos?"),
+            ("strings", @"strings?|violas?|orchestra(?:l)?"),
+            ("trumpet", @"trumpets?"),
+            ("sax", @"sax(?:ophones?)?"),
+            ("flute", @"flutes?"),
+            ("brass", @"brass|horns?|trombones?"),
+            ("vocal", @"vocals?|vox|voices?|choirs?"),
+            ("fx", @"fx|sfx|risers?|impacts?|sweeps?|noises?"),
+        }
+        .Select(x =>
+            (x.Item1, new Regex(@"(?i)(?<![a-z0-9])(?:" + x.Item2 + @")(?![a-z0-9])", RegexOptions.Compiled))
+        )
+        .ToArray();
+
+    // Unpitched hits: a WAV root on these is usually a tool default (often 60), not a pitch.
+    public static bool IsUnpitched(string instrument) => Unpitched.Contains(instrument);
+
+    private static readonly HashSet<string> Unpitched =
     [
-        "flute",
-        "piano",
-        "bass",
-        "kick",
-        "snare",
-        "hihat",
-        "hi hat",
-        "hat",
-        "clap",
-        "cymbal",
-        "percussion",
-        "drum",
-        "pad",
-        "lead",
-        "synth",
-        "guitar",
-        "strings",
-        "violin",
-        "cello",
-        "brass",
-        "trumpet",
-        "sax",
-        "vocal",
-        "organ",
-        "keys",
-        "pluck",
-        "fx",
+        "kick", "snare", "clap", "hat", "cymbal", "tom", "percussion", "drum",
     ];
+    private static readonly Regex BareTempoPattern = new(
+        @"(?<![A-Za-z0-9.])(\d{2,3})(?![A-Za-z0-9.])",
+        RegexOptions.Compiled
+    );
+    private static readonly Regex EmbeddedTempoPattern = new(
+        @"(?i)\btempo\s*[:=]?\s*(\d{2,3}(?:\.\d+)?)\b",
+        RegexOptions.Compiled
+    );
+
+    public static string Instrument(IEnumerable<string> components) =>
+        components
+            .Select(c => Instruments.FirstOrDefault(x => x.Pattern.IsMatch(c)).Name)
+            .FirstOrDefault(x => x != null) ?? "";
+
+    // True when the duration is a whole number of beats (at least two) at this tempo.
+    static bool FitsBeats(double bpm, double? duration) =>
+        duration is > 0
+        && duration.Value * bpm / 60 is var beats
+        && beats >= 1.9
+        && Math.Abs(beats - Math.Round(beats)) <= Math.Max(0.03, beats * 0.004);
+
+    // Tempo sources in order of trust: "120bpm" in the name or folder, the ACID chunk,
+    // a bare number in the name that fits the duration (or any 60-200 number on a
+    // loop), then a "Tempo 120" label in embedded text that fits the duration.
+    public static (double? Bpm, string? Evidence) Tempo(
+        string stem,
+        IEnumerable<string> folders,
+        AudioInfo audio,
+        string type
+    )
+    {
+        foreach (var text in folders.Prepend(stem))
+            if (BpmPattern.Match(text) is { Success: true } m && Parse(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value) is { } explicitBpm)
+                return (explicitBpm, text == stem ? "filename tempo" : "folder tempo");
+
+        if (audio.AcidTempo is { } acid && audio.AcidOneShot != true && Valid(acid) is { } acidBpm)
+            return (acidBpm, "ACID tempo");
+
+        if (type == "oneshot")
+            return (null, null);
+
+        var bare = BareTempoPattern.Matches(stem).Select(m => Parse(m.Groups[1].Value)).OfType<double>().Where(x => x is >= 60 and <= 200).ToList();
+        if (bare.FirstOrDefault(x => FitsBeats(x, audio.Duration)) is var fit and > 0)
+            return (fit, "filename number fits duration");
+        if (type == "loop" && bare.Count == 1)
+            return (bare[0], "filename number on loop");
+
+        if (EmbeddedTempoPattern.Match(audio.Embedded ?? "") is { Success: true } e && Parse(e.Groups[1].Value) is { } embedded && FitsBeats(embedded, audio.Duration))
+            return (embedded, "embedded tempo fits duration");
+
+        return (null, null);
+
+        static double? Parse(string value) =>
+            double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var b) ? Valid(b) : null;
+        static double? Valid(double b) => b is >= 20 and <= 400 ? Math.Round(b, 3) : null;
+    }
 
     public static int? Note(string value, int middleC)
     {
@@ -178,28 +248,67 @@ public static class Metadata
             }
         }
 
+        var folders = Util.Parent(relative).Split('/').Reverse().Select(Util.Tokenize).ToList();
+        var instrument = Instrument(
+            new[] { Util.Tokenize(stem), Util.Tokenize(audio.Embedded ?? "") }.Concat(folders)
+        );
+
+        if (!isPatch && type == "unknown")
+        {
+            if (audio.AcidOneShot == true)
+            {
+                type = "oneshot";
+                confidence = .9;
+                evidence.Add("ACID one-shot flag");
+            }
+            else if (audio.AcidBeats is > 0)
+            {
+                type = "loop";
+                confidence = .85;
+                evidence.Add("ACID beat count");
+            }
+            else if (Unpitched.Contains(instrument) && instrument != "drum" && audio.Duration is null or <= 2.5)
+            {
+                // Named drum hits; duration only guards against long recordings.
+                type = "oneshot";
+                confidence = .6;
+                evidence.Add("drum hit name: " + instrument);
+            }
+        }
+
         int? pitch = Note(stem, settings.MiddleCOctave);
         if (pitch != null)
             evidence.Add("filename note");
 
-        if (audio.Root != null)
+        if (audio.Root != null && Unpitched.Contains(instrument))
+            evidence.Add("WAV root ignored for unpitched " + instrument);
+        else if (audio.Root != null)
         {
             pitch = audio.Root;
             evidence.Add("WAV root");
         }
 
-        var bpmMatch = BpmPattern.Match(stem);
-        double? bpm =
-            bpmMatch.Success
-            && double.TryParse(
-                bpmMatch.Groups[1].Success ? bpmMatch.Groups[1].Value : bpmMatch.Groups[2].Value,
-                System.Globalization.CultureInfo.InvariantCulture,
-                out var b
-            )
-                ? b
-                : null;
-        if (bpm is < 20 or > 400)
-            bpm = null;
+        // Last resort for tonal one-shots: measure the fundamental.
+        if (
+            pitch == null
+            && headers
+            && !isPatch
+            && audio.Rate != null
+            && !Unpitched.Contains(instrument)
+            && instrument != "fx"
+            && (type == "oneshot" || (type == "unknown" && audio.Duration is <= 4))
+            && audio.Duration is > 0.05 and <= 12
+            && Pitch.Detect(absolute) is { } hz
+        )
+        {
+            pitch = Pitch.Note(hz);
+            audio = audio with { Pitch = Math.Round(hz, 2) };
+            evidence.Add($"detected pitch {hz:0.#} Hz");
+        }
+
+        var (bpm, tempoEvidence) = Tempo(stem, folders, audio, type);
+        if (tempoEvidence != null)
+            evidence.Add(tempoEvidence);
 
         var keyMatch = KeyPattern.Match(stem);
         string? key = keyMatch.Success
@@ -210,6 +319,20 @@ public static class Metadata
                         : " minor"
                 )
             : null;
+        // Loop names often give a bare note after the tempo ("110 Db Harmonium"): a major key.
+        if (key == null && type == "loop" && bpm is { } tempo)
+        {
+            var bare = Regex.Match(
+                stem,
+                @"(?<![A-Za-z0-9.])0*" + Math.Round(tempo).ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + @"(?:[ _-]*(?i:bpm))?[ _-]+([A-G][#b]?)(?![A-Za-z0-9#])"
+            );
+            if (bare.Success)
+            {
+                key = bare.Groups[1].Value + " major";
+                evidence.Add("key named after the tempo");
+            }
+        }
         int? vel = Number(VelPattern, stem),
             rr = Number(RRPattern, stem);
         string group = isPatch
@@ -217,9 +340,6 @@ public static class Metadata
             : Util.Slug(
                 RRPattern.Replace(VelPattern.Replace(NotePattern.Replace(stem, " "), " "), " ")
             );
-        var instrument = Instruments.FirstOrDefault(x =>
-            Regex.IsMatch(combined, @"(?i)\b" + Regex.Escape(x) + @"\b")
-        ) ?? "";
         var tags = combined;
         string name = Util.Tokenize(stem);
 
@@ -300,6 +420,9 @@ public static class Wave
                 bits = null,
                 root = null;
             uint? bytesPerSecond = null;
+            double? acidTempo = null;
+            int? acidBeats = null;
+            bool? acidOneShot = null;
             long? data = null,
                 ls = null,
                 le = null;
@@ -352,6 +475,24 @@ public static class Wave
                         }
                     }
                 }
+                else if (type == "acid" && size >= 24)
+                {
+                    uint flags = r.ReadUInt32();
+                    ushort acidRoot = r.ReadUInt16();
+                    r.ReadUInt16();
+                    r.ReadSingle();
+                    uint beats = r.ReadUInt32();
+                    r.ReadUInt16();
+                    r.ReadUInt16();
+                    float tempo = r.ReadSingle();
+                    acidOneShot = (flags & 1) != 0;
+                    if (beats > 0)
+                        acidBeats = (int)beats;
+                    if (float.IsFinite(tempo) && tempo > 0)
+                        acidTempo = tempo;
+                    if ((flags & 2) != 0 && acidRoot <= 127)
+                        root ??= acidRoot;
+                }
                 else if (type == "inst" && size >= 7)
                 {
                     byte note = r.ReadByte();
@@ -390,7 +531,10 @@ public static class Wave
                 ls,
                 le,
                 string.Join(" ", tags),
-                ls != null
+                ls != null,
+                acidTempo,
+                acidBeats,
+                acidOneShot
             );
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

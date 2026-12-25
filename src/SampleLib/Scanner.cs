@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace SampleLib;
 
-public sealed record ScanResult(int AddedOrUpdated, int Unchanged, int Errors, int OfflineRoots);
+public sealed record ScanResult(int AddedOrUpdated, int Unchanged, int Errors, int OfflineRoots, PrepareResult? Patches = null);
 
 public static class Scanner
 {
@@ -25,7 +25,7 @@ public static class Scanner
                     settings.Rules,
                     settings.MiddleCOctave,
                     headers,
-                    Version = 1,
+                    Version = 6,
                 },
                 Util.Json
             )
@@ -37,7 +37,7 @@ public static class Scanner
                     settings.Rules,
                     settings.MiddleCOctave,
                     headers = true,
-                    Version = 1,
+                    Version = 6,
                 },
                 Util.Json
             )

@@ -176,4 +176,203 @@ print('mock success')
     else:
         assert len(list(root.rglob("*.wav")))==12
     # Source filenames unchanged throughout.
+
+def riff(path, frames, chunks=b""):
+    """Mono 16-bit 44.1 kHz WAV with optional extra RIFF chunks."""
+    import struct
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fmt = b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 44100, 88200, 2, 16)
+    data = b"data" + struct.pack("<I", frames * 2) + b"\0\0" * frames
+    body = b"WAVE" + fmt + chunks + data
+    path.write_bytes(b"RIFF" + struct.pack("<I", len(body)) + body)
+
+def smpl(root):
+    import struct
+    return b"smpl" + struct.pack("<I9I", 36, 0, 0, 22676, root, 0, 0, 0, 0, 0)
+
+def acid(tempo, beats, oneshot=False):
+    import struct
+    return b"acid" + struct.pack("<IIHHfIHHf", 24, 1 if oneshot else 0, 60, 0, 0.0, beats, 4, 4, tempo)
+
+# Tempo, type, root and instrument inference (regression for names like
+# "STCR2_90DH_124_Bass_Loop", drum hits with a default WAV root, ACID chunks).
+with tempfile.TemporaryDirectory() as tmp:
+    base = pathlib.Path(tmp); root = base / "store"; home = base / "app"
+    riff(root / "Deep House" / "Bass" / "STCR2_90DH_124_Bass_Loop_01_Dmin.wav", round(44100 * 8 * 60 / 124))
+    riff(root / "DrumRacks" / "Detroit" / "01_ATH_Snares.wav", 4410, smpl(60))
+    riff(root / "DrumRacks" / "Detroit" / "01_ATH_HiHat.wav", 4410, smpl(60))
+    riff(root / "DrumRacks" / "Detroit" / "Bass Drum 1.wav", 4410)
+    riff(root / "Misc" / "Groove.wav", round(44100 * 4 * 60 / 98), acid(98.0, 4))
+    riff(root / "Misc" / "Stab 128.wav", 4410, acid(128.0, 0, oneshot=True))
+    riff(root / "Keys" / "Piano_C3.wav", 4410, smpl(64))
+    riff(root / "Loops" / "HL_TOP_LOOP_125_023.wav", round(44100 * 8 * 60 / 125) + 3000)
+    riff(root / "XRC_SINGLE_SOUNDS" / "XRC_Ab_Dilruba_String_01.wav", 4410)
+    invoke(home, "init")
+    if os.name != "nt":
+        riff(root / "Keys" / "PathForward_134_Am_Piano_Chords_[3:4].wav", 4410)
+    invoke(home, "library", "add", "infer", "--root", root)
+    assert invoke(home, "scan")["errors"] == 0
+    by = {s["name"]: s for s in invoke(home, "search", "")}
+    loop = by["STCR2 90DH 124 Bass Loop 01 Dmin"]
+    assert loop["bpm"] == 124 and loop["instrument"] == "bass" and loop["type"] == "loop", loop
+    snare = by["01 ATH Snares"]
+    assert snare["instrument"] == "snare" and snare["type"] == "oneshot" and snare["note"] is None, snare
+    assert snare["audio"]["root"] == 60
+    assert by["01 ATH Hi Hat"]["instrument"] == "hat"
+    assert by["Bass Drum 1"]["instrument"] == "kick"
+    groove = by["Groove"]
+    assert groove["bpm"] == 98 and groove["type"] == "loop", groove
+    stab = by["Stab 128"]
+    assert stab["type"] == "oneshot" and stab["bpm"] is None, stab
+    assert by["Piano C3"]["note"] == 64 and by["Piano C3"]["instrument"] == "piano"
+    assert by["HL TOP LOOP 125 023"]["bpm"] == 125
+    assert by["XRC Ab Dilruba String 01"]["type"] == "oneshot"
+    assert len(invoke(home, "search", "bpm:123..124")) == 1
+    assert len(invoke(home, "search", "instrument:snare")) == 1
+
+def tone(path, hz, seconds=0.6, decay=3.0):
+    """Mono 16-bit sine with an exponential decay, like a plucked one-shot."""
+    import math, struct
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frames = int(44100 * seconds)
+    samples = b"".join(struct.pack("<h", int(20000 * math.exp(-decay * i / 44100) * math.sin(2 * math.pi * hz * i / 44100))) for i in range(frames))
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(44100); f.writeframes(samples)
+
+# Sampler patches, pitch detection, kit folders, random kits and jams.
+with tempfile.TemporaryDirectory() as tmp:
+    base = pathlib.Path(tmp); root = base / "store"; home = base / "app"
+    # SFZ with inheritance, a default path, note names, transpose and sound shaping.
+    for name in ["Cello A2", "Cello A3"]:
+        wav(root / "Strings" / "Samples" / f"{name}.wav")
+    (root / "Strings" / "SFZ").mkdir(parents=True)
+    (root / "Strings" / "SFZ" / "Cello.sfz").write_text(
+        "// comment\n<control> default_path=..\\Samples\\\n<global> ampeg_release=0.4\n"
+        "<group> lovel=1 hivel=127\n<region> sample=Cello A2.wav lokey=c2 hikey=c3 pitch_keycenter=a2\n"
+        "<region> sample=Cello A3.wav lokey=c#3 hikey=127 pitch_keycenter=57 transpose=12\n"
+        "<region> sample=Cello A3.wav lokey=0 hikey=127 trigger=release\n")
+    # The same patch in another format folder is one instrument, not two.
+    (root / "Strings" / "EXS24").mkdir(); (root / "Strings" / "EXS24" / "Cello.exs").write_bytes(b"dummy")
+    # One key per zone: a bank of hits for pads.
+    wav(root / "Kit" / "Samples" / "Kick.wav"); wav(root / "Kit" / "Samples" / "Snare.wav")
+    (root / "Kit" / "Pads.sfz").write_text("<region> sample=Samples/Kick.wav key=36\n<region> sample=Samples/Snare.wav key=38\n")
+    # Unusable patches never appear: key switches, and missing audio.
+    (root / "Kit" / "Switch.sfz").write_text("<region> sample=Samples/Kick.wav key=36 sw_last=24\n")
+    (root / "Kit" / "Missing.sfz").write_text("<region> sample=Samples/Nothing.wav key=36\n")
+    # Tonal one-shots get a detected root; drum hits never do.
+    tone(root / "Synth" / "Lead Synth One Shot.wav", 220.0)
+    tone(root / "Synth" / "Kick One Shot Tuned.wav", 55.0)
+    # A folder holding a whole kit, and one that is only cymbals.
+    for name in ["Kick 1", "Snare 1", "Clap 1", "Hat Closed", "Open Hat 1"]:
+        wav(root / "Pack A" / "One Shots" / "Kit 1" / f"{name}.wav")
+    for i in range(5):
+        wav(root / "Pack A" / "One Shots" / "Cymbals" / f"Crash {i}.wav")
+    # Loops for a jam: drums at 120, tonal loops in compatible and incompatible keys.
+    wav(root / "Pack B" / "Loops" / "Drum Loop 120bpm.wav")
+    wav(root / "Pack B" / "Loops" / "Bass Loop 120bpm Am.wav")
+    wav(root / "Pack B" / "Loops" / "Piano Loop 120bpm Cmaj.wav")
+    wav(root / "Pack B" / "Loops" / "Synth Loop 120bpm Dm.wav")
+    wav(root / "Pack B" / "Loops" / "Bass Loop 90bpm Am.wav")
+    invoke(home, "init")
+    invoke(home, "library", "add", "gen", "--root", root)
+    scan = invoke(home, "scan")
+    assert scan["errors"] == 0 and scan["patches"]["ready"] == 2 and scan["patches"]["failed"] == 2, scan
+    assert invoke(home, "scan")["patches"]["unchanged"] == 4
+    maps = {pathlib.Path(m["source"]).stem: m for m in invoke(home, "patches", "list")}
+    assert maps["Switch"]["reason"] == "uses key switches" and "Nothing.wav" in maps["Missing"]["reason"], maps
+    assert maps["Cello"]["layout"] == "keys" and maps["Pads"]["layout"] == "pads"
+    assert "Release samples left out" in maps["Cello"]["notes"]
+    assert any("amp envelope" in n for n in maps["Cello"]["notes"]), maps["Cello"]
+    found = invoke(home, "discover")
+    assert sorted(c["name"] for c in found) == ["Cello", "Pads"], found
+    cello = next(c for c in found if c["name"] == "Cello")
+    assert cello["mode"] == "patch" and len(cello["samples"]) == 2 and len(cello["patches"]) == 2
+    plan = invoke(home, "instrument", "build", "--candidate", cello["id"], "--dry-run")
+    regions = sorted((r["root"], r["low"], r["high"]) for r in plan["regions"])
+    assert regions == [(45, 36, 48), (45, 49, 127)], regions  # a2 = 45; 57 transposed up 12 plays as root 45
+    assert plan["layout"] == "keys" and plan["layers"] is False
+    by = {s["name"]: s for s in invoke(home, "search", "one shot")}
+    lead = by["Lead Synth One Shot"]
+    assert lead["note"] == 57 and abs(lead["audio"]["pitch"] - 220) < 2 and "detected pitch" in lead["evidence"], lead
+    assert by["Kick One Shot Tuned"]["note"] is None
+    kits = invoke(home, "kit", "folders")
+    assert [k["name"] for k in kits] == ["Kit 1"] and kits[0]["mode"] == "kit", kits
+    pool = invoke(home, "kit", "random", "--seed", "4")
+    assert pool["scope"] == "Pack A" and {"kick", "snare", "clap", "hat", "open hat", "cymbal"} <= set(pool["roles"]), pool
+    assert len(invoke(home, "kit", "random", "kit 1", "--seed", "1")["roles"]["kick"]) == 1
+    jam = invoke(home, "jam", "--bpm", "120", "--key", "A minor", "--seed", "2")
+    names = {r: sorted(s["name"] for s in l) for r, l in jam["roles"].items()}
+    assert names == {"drums": ["Drum Loop 120bpm"], "bass": ["Bass Loop 120bpm Am"], "music": ["Piano Loop 120bpm Cmaj"]}, names
+    free = invoke(home, "jam", "--seed", "5")
+    assert free["low"] <= 120 <= free["high"] or free["low"] <= 90 <= free["high"], free
+    invoke(home, "jam", "--key", "H minor", status=1)
+    # Tonal loops without a key still make a jam when no key is asked for.
+    wav(root / "Pack C" / "Harmonium Loop 100bpm.wav")
+    invoke(home, "scan")
+    # Searches match word prefixes, stems and name fragments; sound: is instrument:.
+    wav(root / "Pack C" / "XRC_Dilruba_String_01.wav")
+    wav(root / "Pack C" / "Loops" / "XRC 110 Db Harmonium Keys.wav")
+    invoke(home, "scan")
+    assert [x["name"] for x in invoke(home, "search", "XRC string")] == ["XRC Dilruba String 01"]
+    assert len(invoke(home, "search", "dilrub")) == 1
+    assert "XRC Dilruba String 01" in [x["name"] for x in invoke(home, "search", "strings")]
+    assert len(invoke(home, "search", "ruba")) == 1
+    assert len(invoke(home, "search", "sound:kick")) == len(invoke(home, "search", "instrument:kick")) > 0
+    wav(root / "Pack C" / "Loops" / "Kit5_Bass_120_F#m.wav")
+    invoke(home, "scan")
+    sharp = invoke(home, "search", "Kit5")
+    assert [x["name"] for x in sharp] == ["Kit5 Bass 120 F#m"] and sharp[0]["key"] == "F# minor", sharp
+    db = next(x for x in invoke(home, "search", "harmonium") if x["name"] == "XRC 110 Db Harmonium Keys")
+    assert db["key"] == "Db major" and db["bpm"] == 110, db
+    facets = invoke(home, "facets")
+    assert {"sound", "type", "key", "bpm", "pack"} <= set(facets)
+    kick = next(v for v in facets["sound"] if v["label"] == "kick")
+    assert kick["count"] == len(invoke(home, "search", kick["token"]))
+    bpm = next(v for v in facets["bpm"] if v["label"] == "120")
+    assert bpm["count"] == len(invoke(home, "search", bpm["token"])) == 5, bpm
+    pack = next(v for v in facets["pack"] if v["label"] == "Pack A")
+    assert pack["count"] == len(invoke(home, "search", pack["token"]))
+    tree = invoke(home, "kit", "tree")
+    kicks = invoke(home, "kit", "tree", "kick")
+    assert any(f["path"].endswith("Kit 1") and f["complete"] and f["hits"] == 5 for f in kicks), kicks
+    kit1 = next(f for f in tree if f["path"].endswith("Kit 1"))
+    assert kit1["complete"] and kit1["hits"] == 5 and not next(f for f in tree if f["path"].endswith("Cymbals"))["complete"], tree
+    scoped = invoke(home, "kit", "random", "--library", "gen", "--folder", "Pack A/One Shots/Cymbals", "--seed", "1")
+    assert scoped["scope"] == "Cymbals" and set(scoped["roles"]) == {"cymbal"}, scoped
+    pack = invoke(home, "kit", "random", "--library", "gen", "--folder", "Pack A", "--seed", "1")
+    assert pack["scope"] == "Pack A" and "kick" in pack["roles"], pack
+    plain = invoke(home, "jam", "harmonium", "--seed", "1")
+    assert [s["name"] for s in plain["roles"]["music"]] in (["Harmonium Loop 100bpm"], ["XRC 110 Db Harmonium Keys"]), plain
+
+# Converted patches whose samples live elsewhere in the pack: the converter is run again with
+# the samples linked beside the patch, and zones point back at the original files.
+if os.name != "nt":
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp); root = base / "store"; home = base / "app"
+        wav(root / "Pack" / "WAV" / "Hits" / "Hit & Run.wav")
+        (root / "Pack" / "Patches" / "EXS24").mkdir(parents=True)
+        (root / "Pack" / "Patches" / "EXS24" / "Drum.exs").write_bytes(b"dummy")
+        fake = base / "fake-converter"
+        fake.write_text("""#!/usr/bin/env python3
+import pathlib, shutil, sys
+assert sys.argv[1:5] == ['-s', 'exs24', '-d', 'sfz']
+source, target = map(pathlib.Path, sys.argv[5:7])
+folder = source if source.is_dir() else source.parent
+sample = folder / 'Hit & Run.wav'
+if not sample.exists():
+    print('Sample file does not exist: ' + str(folder / 'Hit & Run.wav'))
+    sys.exit(0)
+(target / 'Drum Samples').mkdir(parents=True)
+shutil.copyfile(sample, target / 'Drum Samples' / 'Hit _ Run.wav')
+(target / 'Drum.sfz').write_text('<region> sample=Drum Samples/Hit _ Run.wav key=36\\n')
+""")
+        fake.chmod(0o755)
+        invoke(home, "init")
+        invoke(home, "config", "set", "converter", fake)
+        invoke(home, "library", "add", "conv", "--root", root)
+        assert invoke(home, "scan")["patches"]["ready"] == 1
+        drum = invoke(home, "discover")[0]
+        assert drum["layout"] == "pads" and drum["samples"][0]["relative"] == "Pack/WAV/Hits/Hit & Run.wav", drum
+        assert not (home / "generated").exists()
+
 print("Smoke tests passed")

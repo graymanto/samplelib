@@ -34,7 +34,7 @@ public sealed class Catalog : IDisposable
             CREATE INDEX IF NOT EXISTS ix_samples_library ON samples(library,relative);
             CREATE INDEX IF NOT EXISTS ix_samples_filters ON samples(kind,type,note,bpm);
             CREATE TABLE IF NOT EXISTS overrides(id TEXT PRIMARY KEY REFERENCES samples(id), body TEXT NOT NULL);
-            CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(name,relative,instrument,tags, content='samples',content_rowid='rowid',tokenize='unicode61');
+            CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(name,relative,instrument,tags, content='samples',content_rowid='rowid',tokenize='porter unicode61');
             CREATE TRIGGER IF NOT EXISTS samples_ai AFTER INSERT ON samples BEGIN
                 INSERT INTO search_index(rowid,name,relative,instrument,tags) VALUES(new.rowid,new.name,new.relative,new.instrument,new.tags); END;
             CREATE TRIGGER IF NOT EXISTS samples_ad AFTER DELETE ON samples BEGIN
@@ -43,9 +43,20 @@ public sealed class Catalog : IDisposable
                 INSERT INTO search_index(search_index,rowid,name,relative,instrument,tags) VALUES('delete',old.rowid,old.name,old.relative,old.instrument,old.tags);
                 INSERT INTO search_index(rowid,name,relative,instrument,tags) VALUES(new.rowid,new.name,new.relative,new.instrument,new.tags); END;
             CREATE TABLE IF NOT EXISTS conversions(signature TEXT PRIMARY KEY, output TEXT NOT NULL, created TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS patch_maps(id TEXT PRIMARY KEY, signature TEXT NOT NULL, body TEXT NOT NULL);
             PRAGMA user_version=1;
             """
         );
+
+        // Catalogues made before stemming get the index rebuilt with it.
+        if (Scalar("SELECT sql FROM sqlite_master WHERE name='search_index'") is string sql && !sql.Contains("porter"))
+            Execute(
+                """
+                DROP TABLE search_index;
+                CREATE VIRTUAL TABLE search_index USING fts5(name,relative,instrument,tags, content='samples',content_rowid='rowid',tokenize='porter unicode61');
+                INSERT INTO search_index(search_index) VALUES('rebuild');
+                """
+            );
     }
 
     private SqliteCommand Cmd(string sql, params (string, object?)[] args)
@@ -321,7 +332,7 @@ public sealed class Catalog : IDisposable
             {
                 "type" => "type",
                 "library" => "library",
-                "instrument" => "instrument",
+                "instrument" or "sound" => "instrument",
                 "key" => "musical_key",
                 "kind" => "kind",
                 "note" => "note",
@@ -367,15 +378,14 @@ public sealed class Catalog : IDisposable
                 throw new ArgumentException("Unknown search field: " + field);
             else
             {
+                // Words match as prefixes of stemmed words ("hindustan", "strings"), and
+                // longer fragments anywhere in a name.
                 clause =
-                    $"s.rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH {param})";
-                bool prefix = value.EndsWith('*');
-                args.Add(
-                    (
-                        param,
-                        "\"" + value.TrimEnd('*').Replace("\"", "\"\"") + "\"" + (prefix ? "*" : "")
-                    )
-                );
+                    $"(s.rowid IN (SELECT rowid FROM search_index WHERE search_index MATCH {param})"
+                    + (value.Length >= 3 ? $" OR instr(lower(s.name),lower({param}s)) > 0)" : ")");
+                args.Add((param, "\"" + value.TrimEnd('*').Replace("\"", "\"\"") + "\"*"));
+                if (value.Length >= 3)
+                    args.Add((param + "s", value.TrimEnd('*')));
             }
 
             where.Add(not ? $"NOT ({clause})" : clause);
@@ -429,6 +439,29 @@ public sealed class Catalog : IDisposable
             ("$k", key),
             ("$o", output),
             ("$d", DateTime.UtcNow.ToString("O"))
+        );
+
+    public sealed record StoredPatch(string Signature, PatchMap Map);
+
+    public Dictionary<string, StoredPatch> PatchMaps()
+    {
+        using var c = Cmd("SELECT id,signature,body FROM patch_maps");
+        using var r = c.ExecuteReader();
+        var result = new Dictionary<string, StoredPatch>();
+        while (r.Read())
+            if (JsonSerializer.Deserialize<PatchMap>(r.GetString(2), Util.Json) is { } map)
+                result[r.GetString(0)] = new(r.GetString(1), map);
+        return result;
+    }
+
+    public void RemovePatchMap(string id) => Execute("DELETE FROM patch_maps WHERE id=$id", ("$id", id));
+
+    public void PatchMap(string id, string signature, PatchMap map) =>
+        Execute(
+            "INSERT OR REPLACE INTO patch_maps VALUES($id,$sig,$body)",
+            ("$id", id),
+            ("$sig", signature),
+            ("$body", JsonSerializer.Serialize(map, Util.Json))
         );
 
     public void Export(string path)

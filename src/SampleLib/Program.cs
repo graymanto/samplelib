@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using System.Globalization;
 using System.Text.Json;
 using SampleLib;
@@ -92,7 +93,7 @@ internal static class Cli
 {
     private const string CandidateColumns = """
         1. Candidate ID (first 12 characters, usable with instrument show)
-        2. Mode (patch, pitched, or kit)
+        2. Mode (patch, multisample, or kit)
         3. Confidence (heuristic grouping confidence: low, medium, or high)
         4. Local samples / total samples (0/0 for a patch-only candidate)
         5. Patch count (number of catalogue patches in the candidate)
@@ -187,6 +188,37 @@ internal static class Cli
             "Build an SFZ instrument. Use --dry-run to preview or --portable to copy selected audio beside the SFZ."
         ),
         (
+            "patches prepare",
+            "[--force]",
+            "Read SFZ patches and convert other sampler patches with ConvertWithMoss so they can be built. Runs after every scan."
+        ),
+        ("patches list", "[--failed]", "Show prepared sampler patches, and why others cannot be used."),
+        (
+            "kit folders",
+            "[QUERY] [--local] [--limit N]",
+            "Find folders that already hold a complete drum kit."
+        ),
+        (
+            "kit random",
+            "[QUERY] [--local] [--seed N] [--per-role N] [--library ID --folder PATH]",
+            "Suggest kit pieces by role from a random pack, from the samples matching QUERY, or from under one folder."
+        ),
+        (
+            "kit tree",
+            "[QUERY] [--local]",
+            "List the folders holding drum hits, with their counts and whether each is a complete kit."
+        ),
+        (
+            "facets",
+            "[QUERY] [--local] [--limit N]",
+            "Count the values of sound, type, key, bpm and pack among the samples matching QUERY, for filters and autocomplete."
+        ),
+        (
+            "jam",
+            "[QUERY] [--bpm N|A..B] [--key KEY] [--local] [--seed N] [--per-role N]",
+            "Suggest loops by role at one tempo and a compatible key. Unset tempo and key are chosen at random."
+        ),
+        (
             "convert",
             """
             [FOLDER | --query QUERY | --candidate ID] [--output DIR]
@@ -272,6 +304,7 @@ internal static class Cli
                 return 0;
             }
 
+            bool explicitHome = a.Opt("home") != null || Environment.GetEnvironmentVariable("SAMPLIB_HOME") != null;
             var home = Path.GetFullPath(
                 a.Opt("home")
                     ?? Environment.GetEnvironmentVariable("SAMPLIB_HOME")
@@ -301,8 +334,9 @@ internal static class Cli
                     ? n
                     : throw new ArgumentException("Limit must be nonnegative");
 
+            // Converter output is addressed by absolute path, not through a library root.
             IEnumerable<Sample> Resolve(IEnumerable<Sample> source) =>
-                source.Select(locations.Resolve);
+                source.Select(s => s.Library == "generated" ? s : locations.Resolve(s));
 
             bool MatchLocal(Sample s) => !a.Has("local") || s.Resolved != null;
 
@@ -347,10 +381,23 @@ internal static class Cli
             IEnumerable<Sample> Search(string q, bool patches = false) =>
                 Resolve(catalog.Search(q, patches));
 
-            List<Candidate> Candidates(string query)
-            {
-                var candidates = Instruments.Discover(catalog.Search("", true));
+            string generated = Patches.Generated(home, explicitHome);
 
+            Dictionary<string, PatchMap> Maps() =>
+                catalog.PatchMaps().ToDictionary(x => x.Key, x => x.Value.Map);
+
+            PrepareResult Prepare(bool force) =>
+                Patches.Prepare(catalog, settings, Resolve(catalog.Search("", true)).ToList(), generated, force);
+
+            List<Sample> Pool(string query) =>
+                Resolve(catalog.Search(query)).Where(MatchLocal).ToList();
+
+            int Seed() => a.Opt("seed") is { } text ? int.Parse(text, CultureInfo.InvariantCulture) : System.Random.Shared.Next();
+
+            List<Candidate> Candidates(string query) => Filter(Instruments.Discover(catalog.Search("", true), Maps()), query);
+
+            List<Candidate> Filter(List<Candidate> candidates, string query)
+            {
                 if (query.Length > 0)
                 {
                     var hits = catalog.Search(query, true).Select(s => s.Id).ToHashSet();
@@ -606,8 +653,86 @@ internal static class Cli
                         throw new ArgumentException("Unknown library");
 
                     var scan = Scanner.Scan(catalog, settings, lib, !a.Has("fast"), a.Has("force"));
-                    Print(scan);
+                    var prepared = Prepare(a.Has("force"));
+                    Print(scan with { Patches = prepared });
                     return scan.Errors > 0 ? 2 : 0;
+                case "patches":
+                    switch (a.At(1))
+                    {
+                        case "prepare":
+                            a.Validate("force");
+                            Print(Prepare(a.Has("force")));
+                            return 0;
+                        case "list":
+                            a.Validate("failed");
+                            var stored = catalog.PatchMaps();
+                            Print(
+                                stored
+                                    .Where(x => !a.Has("failed") || !x.Value.Map.Ready)
+                                    .Select(x => new
+                                    {
+                                        id = x.Key,
+                                        x.Value.Map.Status,
+                                        x.Value.Map.Reason,
+                                        x.Value.Map.Format,
+                                        x.Value.Map.Source,
+                                        x.Value.Map.Layout,
+                                        zones = x.Value.Map.Zones.Count,
+                                        x.Value.Map.Notes,
+                                    })
+                                    .OrderBy(x => x.Source, StringComparer.Ordinal)
+                            );
+                            return 0;
+                        default:
+                            throw new ArgumentException("Unknown patches verb");
+                    }
+                case "kit":
+                    switch (a.At(1))
+                    {
+                        case "folders":
+                            a.Validate("local", "limit");
+                            ShowCandidates(Filter(Kits.Folders(catalog.Search("", false)), string.Join(" ", a.Pos.Skip(2))));
+                            return 0;
+                        case "random":
+                            a.Validate("local", "seed", "per-role", "library", "folder");
+                            var kitQuery = string.Join(" ", a.Pos.Skip(2));
+                            var kitRows = Pool(kitQuery);
+                            var folder = a.Opt("folder")?.Trim('/');
+                            if (folder != null)
+                                kitRows = kitRows
+                                    .Where(s =>
+                                        (a.Opt("library") is not { } lib || s.Library == lib)
+                                        && (folder.Length == 0 || s.Relative.StartsWith(folder + "/", StringComparison.Ordinal))
+                                    )
+                                    .ToList();
+                            var random = Kits.Random(kitRows, kitQuery.Trim().Length > 0 || folder != null, Seed(), a.Int("per-role", 16));
+                            if (folder is { Length: > 0 })
+                                random = random with { Scope = Regex.Replace(folder.Split('/')[^1], @"\s*\([0-9a-f]{8,}\)$", "") };
+                            Print(random);
+                            return 0;
+                        case "tree":
+                            a.Validate("local");
+                            // Whole folders, so counts and completeness do not shrink to the hits a search matched.
+                            var treeQuery = string.Join(" ", a.Pos.Skip(2)).Trim();
+                            var tree = Kits.Tree(Pool(""));
+                            if (treeQuery.Length > 0)
+                            {
+                                var matched = Pool(treeQuery).Select(s => (s.Library, Util.Parent(s.Relative))).ToHashSet();
+                                tree = tree.Where(f => matched.Contains((f.Library, f.Path))).ToList();
+                            }
+                            Print(tree);
+                            return 0;
+                        default:
+                            throw new ArgumentException("Unknown kit verb");
+                    }
+                case "facets":
+                    a.Validate("local", "limit");
+                    Print(Facets.Count(Pool(string.Join(" ", a.Pos.Skip(1))), a.Int("limit", 200)));
+                    return 0;
+                case "jam":
+                    a.Validate("local", "seed", "per-role", "bpm", "key");
+                    Print(Jam.Suggest(Pool(string.Join(" ", a.Pos.Skip(1))), a.Opt("bpm"), a.Opt("key"), Seed(), a.Int("per-role", 16)));
+                    return 0;
                 case "search":
                     a.Validate("local", "offline", "limit", "patches", "instruments");
 
@@ -717,6 +842,33 @@ internal static class Cli
                         != 1
                     )
                         throw new ArgumentException("Select one input: paths, query or candidate");
+
+                    if (candidate?.Mode == "patch")
+                    {
+                        var map = Maps().GetValueOrDefault(candidate.Id)
+                            ?? throw new ArgumentException("Patch is not prepared");
+                        var byId = Resolve(catalog.Search("", false)).ToDictionary(x => x.Id);
+                        var patchRegions = Patches.Regions(map, byId);
+                        var patchOutput = Instruments.Write(
+                            a.Opt("name") ?? candidate.Name,
+                            patchRegions,
+                            Output(),
+                            a.Has("portable"),
+                            a.Has("dry-run")
+                        );
+                        Print(
+                            new
+                            {
+                                status = a.Has("dry-run") ? "planned" : "built",
+                                output = patchOutput,
+                                layout = map.Layout,
+                                layers = Patches.Layered(patchRegions),
+                                notes = map.Notes,
+                                regions = patchRegions,
+                            }
+                        );
+                        return 0;
+                    }
 
                     var selected = candidate?.Samples
                         ?? (

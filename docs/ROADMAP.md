@@ -18,8 +18,9 @@
    tags and proprietary external metadata). Collect anonymized filename/header
    examples. Add fixture-based regressions. Support more embedded tags (ID3,
    BWF, iXML, ACID, metadata sidecars) and additional audio headers; distinguish
-   root pitch from musical key. Infer BPM without explicit suffix only when
-   provider-specific rules establish meaning. Allow per-library octave rules.
+   root pitch from musical key. Bare filename BPM numbers are accepted only
+   on loops or when the length fits a whole number of beats; add provider-specific
+   rules where that is not enough. Allow per-library octave rules.
 2. Validate real ConvertWithMoss CLI versions/format IDs, exact patch/sample
    references and outputs on macOS and Windows. Current adapter matches by
    stem/scope and validates a simple SFZ subset; improve mapping identity by
