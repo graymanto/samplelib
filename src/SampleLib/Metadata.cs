@@ -142,7 +142,12 @@ public static class Metadata
             if (BpmPattern.Match(text) is { Success: true } m && Parse(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value) is { } explicitBpm)
                 return (explicitBpm, text == stem ? "filename tempo" : "folder tempo");
 
-        if (audio.AcidTempo is { } acid && audio.AcidOneShot != true && Valid(acid) is { } acidBpm)
+        // Exporters often leave the ACID tempo at a default such as 120 while the beat count is
+        // right: a 16-beat loop of 8.89 s is 108 BPM whatever the chunk says. Trust the tempo
+        // only when it agrees with beats and length.
+        double? fromBeats = audio.AcidBeats is > 0 && audio.Duration is > 0 ? audio.AcidBeats.Value * 60 / audio.Duration.Value : null;
+        if (audio.AcidTempo is { } acid && audio.AcidOneShot != true && Valid(acid) is { } acidBpm
+            && (fromBeats is not { } counted || Math.Abs(acidBpm - counted) <= counted * 0.015))
             return (acidBpm, "ACID tempo");
 
         if (type == "oneshot")
@@ -156,6 +161,9 @@ public static class Metadata
 
         if (EmbeddedTempoPattern.Match(audio.Embedded ?? "") is { Success: true } e && Parse(e.Groups[1].Value) is { } embedded && FitsBeats(embedded, audio.Duration))
             return (embedded, "embedded tempo fits duration");
+
+        if (audio.AcidOneShot != true && fromBeats is { } beatsTempo && Valid(Math.Abs(beatsTempo - Math.Round(beatsTempo)) < 0.05 ? Math.Round(beatsTempo) : beatsTempo) is { } counted2)
+            return (counted2, "ACID beat count and length");
 
         return (null, null);
 

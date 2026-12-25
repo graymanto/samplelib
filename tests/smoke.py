@@ -204,6 +204,9 @@ with tempfile.TemporaryDirectory() as tmp:
     riff(root / "DrumRacks" / "Detroit" / "Bass Drum 1.wav", 4410)
     riff(root / "Misc" / "Groove.wav", round(44100 * 4 * 60 / 98), acid(98.0, 4))
     riff(root / "Misc" / "Stab 128.wav", 4410, acid(128.0, 0, oneshot=True))
+    # A stale default ACID tempo: 16 beats in 8.89 s is 108 BPM, as the name says.
+    riff(root / "Melodic" / "RP4_108_Bb_STRING_4.wav", round(44100 * 16 * 60 / 108), acid(120.0, 16))
+    riff(root / "Melodic" / "Pad_Texture.wav", round(44100 * 8 * 60 / 93), acid(120.0, 8))
     riff(root / "Keys" / "Piano_C3.wav", 4410, smpl(64))
     riff(root / "Loops" / "HL_TOP_LOOP_125_023.wav", round(44100 * 8 * 60 / 125) + 3000)
     riff(root / "XRC_SINGLE_SOUNDS" / "XRC_Ab_Dilruba_String_01.wav", 4410)
@@ -226,6 +229,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert stab["type"] == "oneshot" and stab["bpm"] is None, stab
     assert by["Piano C3"]["note"] == 64 and by["Piano C3"]["instrument"] == "piano"
     assert by["HL TOP LOOP 125 023"]["bpm"] == 125
+    stale = by["RP4 108 Bb STRING 4"]
+    assert stale["bpm"] == 108 and stale["key"] == "Bb major", stale
+    assert by["Pad Texture"]["bpm"] == 93 and "beat count" in by["Pad Texture"]["evidence"], by["Pad Texture"]
     assert by["XRC Ab Dilruba String 01"]["type"] == "oneshot"
     assert len(invoke(home, "search", "bpm:123..124")) == 1
     assert len(invoke(home, "search", "instrument:snare")) == 1
@@ -343,6 +349,18 @@ with tempfile.TemporaryDirectory() as tmp:
     assert pack["scope"] == "Pack A" and "kick" in pack["roles"], pack
     plain = invoke(home, "jam", "harmonium", "--seed", "1")
     assert [s["name"] for s in plain["roles"]["music"]] in (["Harmonium Loop 100bpm"], ["XRC 110 Db Harmonium Keys"]), plain
+    # Jams from one folder; a BPM range settles on one tempo inside it.
+    inpack = invoke(home, "jam", "--library", "gen", "--folder", "Pack C", "--seed", "1")
+    picked = [x for l in inpack["roles"].values() for x in l]
+    assert picked and all(x["relative"].startswith("Pack C/") for x in picked), inpack
+    for seed in range(1, 6):
+        ranged = invoke(home, "jam", "--bpm", "85..125", "--seed", str(seed))
+        tempos = {round(x["bpm"]) for l in ranged["roles"].values() for x in l}
+        assert len(tempos) == 1 and ranged["high"] - ranged["low"] == 1, ranged
+    trees = invoke(home, "folders", "type:loop")
+    loops = {f["path"]: f for f in trees}
+    assert loops["Pack B/Loops"]["hits"] == 5 and "drums" in loops["Pack B/Loops"]["roles"], trees
+    assert all(f["hits"] > 0 for f in trees) and "Pack A/One Shots/Cymbals" not in loops, trees
 
 # Converted patches whose samples live elsewhere in the pack: the converter is run again with
 # the samples linked beside the patch, and zones point back at the original files.

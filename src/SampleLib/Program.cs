@@ -215,8 +215,14 @@ internal static class Cli
         ),
         (
             "jam",
-            "[QUERY] [--bpm N|A..B] [--key KEY] [--local] [--seed N] [--per-role N]",
-            "Suggest loops by role at one tempo and a compatible key. Unset tempo and key are chosen at random."
+            "[QUERY] [--bpm N|A..B] [--key KEY] [--library ID --folder PATH] [--local] [--seed N] [--per-role N]",
+            "Suggest loops by role at one tempo and a compatible key. Unset tempo and key are chosen at random;\n"
+                + "a BPM range picks one tempo inside it. --library and --folder limit it to one folder."
+        ),
+        (
+            "folders",
+            "[QUERY] [--local]",
+            "List the folders holding samples that match, with counts and the jam roles found in each."
         ),
         (
             "convert",
@@ -391,6 +397,22 @@ internal static class Cli
 
             List<Sample> Pool(string query) =>
                 Resolve(catalog.Search(query)).Where(MatchLocal).ToList();
+
+            // --library and --folder narrow to one folder and everything below it.
+            (List<Sample> Rows, string? Folder) InFolder(List<Sample> rows)
+            {
+                var folder = a.Opt("folder")?.Trim('/');
+                if (folder == null && a.Opt("library") == null)
+                    return (rows, null);
+                return (
+                    rows.Where(s =>
+                            (a.Opt("library") is not { } lib || s.Library == lib)
+                            && (string.IsNullOrEmpty(folder) || s.Relative.StartsWith(folder + "/", StringComparison.Ordinal))
+                        )
+                        .ToList(),
+                    folder
+                );
+            }
 
             int Seed() => a.Opt("seed") is { } text ? int.Parse(text, CultureInfo.InvariantCulture) : System.Random.Shared.Next();
 
@@ -696,15 +718,7 @@ internal static class Cli
                         case "random":
                             a.Validate("local", "seed", "per-role", "library", "folder");
                             var kitQuery = string.Join(" ", a.Pos.Skip(2));
-                            var kitRows = Pool(kitQuery);
-                            var folder = a.Opt("folder")?.Trim('/');
-                            if (folder != null)
-                                kitRows = kitRows
-                                    .Where(s =>
-                                        (a.Opt("library") is not { } lib || s.Library == lib)
-                                        && (folder.Length == 0 || s.Relative.StartsWith(folder + "/", StringComparison.Ordinal))
-                                    )
-                                    .ToList();
+                            var (kitRows, folder) = InFolder(Pool(kitQuery));
                             var random = Kits.Random(kitRows, kitQuery.Trim().Length > 0 || folder != null, Seed(), a.Int("per-role", 16));
                             if (folder is { Length: > 0 })
                                 random = random with { Scope = Regex.Replace(folder.Split('/')[^1], @"\s*\([0-9a-f]{8,}\)$", "") };
@@ -730,8 +744,12 @@ internal static class Cli
                     Print(Facets.Count(Pool(string.Join(" ", a.Pos.Skip(1))), a.Int("limit", 200)));
                     return 0;
                 case "jam":
-                    a.Validate("local", "seed", "per-role", "bpm", "key");
-                    Print(Jam.Suggest(Pool(string.Join(" ", a.Pos.Skip(1))), a.Opt("bpm"), a.Opt("key"), Seed(), a.Int("per-role", 16)));
+                    a.Validate("local", "seed", "per-role", "bpm", "key", "library", "folder");
+                    Print(Jam.Suggest(InFolder(Pool(string.Join(" ", a.Pos.Skip(1)))).Rows, a.Opt("bpm"), a.Opt("key"), Seed(), a.Int("per-role", 16)));
+                    return 0;
+                case "folders":
+                    a.Validate("local");
+                    Print(Folders.Tree(Pool(string.Join(" ", a.Pos.Skip(1)))));
                     return 0;
                 case "search":
                     a.Validate("local", "offline", "limit", "patches", "instruments");

@@ -35,7 +35,7 @@ public static class Kits
     private static string Clean(string folder) => Regex.Replace(folder, @"\s*\([0-9a-f]{8,}\)$", "");
 
     // The folder's own name, prefixed by its parent's when it only says "One Shot Drums" or similar.
-    private static string FolderName(string parent)
+    public static string FolderName(string parent)
     {
         var parts = parent.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Clean).ToArray();
         if (parts.Length == 0)
@@ -142,6 +142,26 @@ public static class Kits
     }
 }
 
+public static class Folders
+{
+    // Every folder holding matching samples directly; the front end nests them into a tree.
+    public static List<Kits.Folder> Tree(IEnumerable<Sample> rows) =>
+        rows.Where(s => s.Kind == "audio")
+            .GroupBy(s => (s.Library, Parent: Util.Parent(s.Relative)))
+            .Select(g => new Kits.Folder(
+                g.Key.Library,
+                g.Key.Parent,
+                Kits.FolderName(g.Key.Parent),
+                g.Count(),
+                g.Count(s => s.Resolved != null),
+                false,
+                g.Select(Jam.Role).Distinct().OrderBy(r => Array.IndexOf(Jam.Roles, r)).ToList()
+            ))
+            .OrderBy(f => f.Library)
+            .ThenBy(f => f.Path, StringComparer.Ordinal)
+            .ToList();
+}
+
 public static class Jam
 {
     public static readonly string[] Roles = ["drums", "percussion", "bass", "music", "vocal", "fx"];
@@ -212,6 +232,13 @@ public static class Jam
             range = (Math.Round(b) - 0.5, Math.Round(b) + 0.5);
         }
         loops = loops.Where(s => s.Bpm >= range.Low && s.Bpm <= range.High).ToList();
+        // A range is where to look, not a licence to mix tempos: settle on one whole BPM in it.
+        if (loops.Count > 0 && range.High - range.Low > 1)
+        {
+            var b = Math.Round(loops[random.Next(loops.Count)].Bpm!.Value);
+            range = (b - 0.5, b + 0.5);
+            loops = loops.Where(s => s.Bpm >= range.Low && s.Bpm <= range.High).ToList();
+        }
 
         var wanted = Key(key);
         if (key != null && wanted == null)

@@ -115,13 +115,19 @@ samplib facets [QUERY] [--local] [--limit N]   # sound, type, key, bpm and pack 
 samplib kit tree [QUERY] [--local]             # folders of drum hits; complete marks a whole kit
 samplib kit folders [QUERY] [--local]          # complete kit folders as candidates
 samplib kit random [QUERY] [--library ID --folder PATH] [--seed N]
-samplib jam [QUERY] [--bpm N|A..B] [--key "A minor"] [--seed N]
+samplib jam [QUERY] [--bpm N|A..B] [--key "A minor"] [--library ID --folder PATH] [--seed N]
+samplib folders [QUERY] [--local]              # folders holding matching samples, with counts and jam roles
 ```
 
 Each facet value carries the search token that selects it, e.g.
 `key:"F minor"` or `bpm:123.5..124.5`, for autocomplete in a front end.
 `kit tree` reports whole folders even when a query matched only some of their
 hits. `kit random --folder` picks a kit from that folder and everything below it.
+
+A jam BPM range picks one tempo inside it: loops play at their own speed, so a jam
+never mixes tempos. An ACID tempo that disagrees with the chunk's own beat count
+and the file length is ignored (exporters often leave it at 120); the name's
+tempo, or beats over length, is used instead.
 
 Loop names that put a bare note after the tempo ("XRC 110 Db Harmonium Keys")
 are read as that major key.

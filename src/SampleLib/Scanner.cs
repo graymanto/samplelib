@@ -25,7 +25,7 @@ public static class Scanner
                     settings.Rules,
                     settings.MiddleCOctave,
                     headers,
-                    Version = 6,
+                    Version = 7,
                 },
                 Util.Json
             )
@@ -37,7 +37,7 @@ public static class Scanner
                     settings.Rules,
                     settings.MiddleCOctave,
                     headers = true,
-                    Version = 6,
+                    Version = 7,
                 },
                 Util.Json
             )
