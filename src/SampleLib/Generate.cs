@@ -273,6 +273,7 @@ public static class Facets
 
     public static Dictionary<string, List<Value>> Count(List<Sample> rows, int limit)
     {
+        int favourites = rows.Count(s => s.Favourite);
         List<Value> Of(IEnumerable<(string Label, string Token)> values, bool byCount = true)
         {
             var groups = values.Where(v => v.Label.Length > 0).GroupBy(v => v.Token).Select(g => new Value(g.First().Label, g.Key, g.Count()));
@@ -287,6 +288,7 @@ public static class Facets
             ["bpm"] = Of(audio.Where(s => s.Bpm != null).Select(s => (Math.Round(s.Bpm!.Value).ToString(System.Globalization.CultureInfo.InvariantCulture), "bpm:" + (Math.Round(s.Bpm!.Value) - 0.5).ToString(System.Globalization.CultureInfo.InvariantCulture) + ".." + (Math.Round(s.Bpm!.Value) + 0.5).ToString(System.Globalization.CultureInfo.InvariantCulture))), false)
                 .OrderBy(v => double.Parse(v.Label, System.Globalization.CultureInfo.InvariantCulture)).ToList(),
             ["pack"] = Of(audio.Select(s => (Pack(s), "pack:" + Quote(Pack(s))))),
+            ["favourite"] = favourites > 0 ? [new("Favourites", "fav:yes", favourites)] : [],
         };
     }
 }

@@ -1,134 +1,82 @@
 # Roadmap
 
-## v0.1 delivered — first CLI
+Where SampleLib is, and where it is going. The REAPER browser has its own
+roadmap for interface work; anything that needs catalogue knowledge is built
+here first.
 
-- Logical libraries, multiple root paths and prefix mappings; offline search.
-- Incremental passive audio/header scan and supported patch discovery.
-- SQLite FTS5 with structured filters; user overrides and grouping rules.
-- Non-destructive logical filename normalization.
-- Pitched and kit mapping, velocity groups, round robin, WAV loop points.
-- SFZ referenced/portable native exports, batch conversion adapter with
-  conservative fallback, history and per-candidate status.
-- Catalogue snapshot export/import, no server or concurrent remote access.
-- CLI JSON output and process-level tests.
+## Done
 
-## v0.1.x — validate and harden on Ian's real library
+**Catalogue**
+- Logical libraries with per-machine roots and prefix mappings. Search works with drives disconnected.
+- Incremental scanning of headers and supported patches.
+- Inference of type, instrument, root, tempo and key, with corrections and rules that survive rescans.
+- Non-destructive display-name plans.
+- Catalogue snapshots for moving between machines.
 
-1. Test real Loopcloud/LANDR sample pack naming and metadata (including vendor
-   tags and proprietary external metadata). Collect anonymized filename/header
-   examples. Add fixture-based regressions. Support more embedded tags (ID3,
-   BWF, iXML, ACID, metadata sidecars) and additional audio headers; distinguish
-   root pitch from musical key. Bare filename BPM numbers are accepted only
-   on loops or when the length fits a whole number of beats; add provider-specific
-   rules where that is not enough. Allow per-library octave rules.
-2. Validate real ConvertWithMoss CLI versions/format IDs, exact patch/sample
-   references and outputs on macOS and Windows. Current adapter matches by
-   stem/scope and validates a simple SFZ subset; improve mapping identity by
-   parsing patch references, constrain directory scans per batch, skip duplicate
-   external conversions and preserve only referenced audio. Never attempt
-   to bypass encrypted formats. Add optional legacy HALion converter adapter if
-   a working installed utility is available.
-3. Audition SFZ in sfizz, DecentSampler conversion and MSoundFactory. Verify
-   loop points, velocity, paths, RR behavior; add exporter compatibility flags.
-   Explore user-authorized Melda batch import automation only if stable API exists.
-4. Add sample sets, explicit user-defined candidate memberships, richer
-   grouping overrides (articulation, vendor aliases, naming captures), candidate
-   persistence, ID files/lists and preview/approve plans. Add configurable
-   instrument key range, velocity thresholds, exclusive groups for hats, etc.
-5. Performance tests on million-file indexes. Stream SQL results; batch
-   prepared upserts, measure scan time, add cancellation and resume. Discovery
-   currently loads catalogue metadata, and may need a persistent group index.
-   Add indexed normalized path tokens, ranking, facets, aliases, substring/fuzzy
-   search, saved queries, favourites, ratings, source-pack registration and
-   user annotation. Current search is AND/prefix/exclusion/typed filters.
-6. Strengthen conversion signatures (content hashes only when beneficial,
-   converter version, actual sample references instead of inferred candidates,
-   local output verification). Make conversion records explicitly per-machine.
-   Add partial failure reporting per instrument and structured progress events.
-7. Explicitly manage missing/archived state, cloud placeholder availability and
-   multiple roots with conflicting copies. Add scan completeness/error summaries,
-   archive listing without extraction and safe restoration of selected files.
-   Never auto-remove catalogue records. Improve fast-scan semantics: unchanged
-   rich metadata is retained; changing rules with --fast can discard header
-   data, so use a normal scan when changing rules. Add atomic multi-item override
-   transactions and robust snapshot replacement locks.
+**Search**
+- FTS5 search with fuzzy word matching and typed fields.
+- Facets for autocomplete.
+- Favourites (`fav:yes`) and saved searches.
 
-## v0.2 — Audio analysis, optional Python/native tools
+**Instruments**
+- Discovery of pitched multisamples, one-shot banks and patches.
+- Native SFZ export, referenced or portable.
+- Batch conversion through ConvertWithMoss, with conservative fallbacks and history.
 
-Independent versioned analysis records per sample/content signature, containing
-algorithm version, confidence, observations and timestamp. Keep existing manual
-values authoritative. Header scan must remain cheap and usable without optional
-tools. Only analyze selected available audio; persist results even if later offline.
+**Kits and jams**
+- Drum folder trees and complete-kit detection.
+- Random kits from a pack, query or folder.
+- Jams of loops at one tempo and key.
+- Exact copies skipped in both.
 
-- Fundamental pitch / note detection and cents deviation, confidence for
-  polyphonic/unpitched material. BPM/key detection where meaningful.
-- Transients, silence, loudness, peak/RMS, spectral features, waveform
-  thumbnails, loop point suggestions. Tag inference based on acoustic features.
-- Optional aubio/librosa/Essentia/FFmpeg adapters: evaluate accuracy, licensing,
-  install size, speed and cross-platform availability. Prefer one persistent
-  batch worker over interpreter startup per sample. Cache decoded features.
+**Analysis (opt-in, incremental, versioned)**
+- Sound profiles, audio fingerprints, and cautious tempo and key detection for loops whose names give none.
+- Measured values never override named or manual ones, and are marked `detected`.
 
-## v0.3 — Similarity search and creative instrument generation
+**Similar sounds and duplicates**
+- `similar` ranks by weighted distance over the profiles, with one or several seeds and any search as a filter.
+- `duplicates` groups identical audio.
 
-A particularly important requested feature: find samples that sound alike
-and assign related but different samples to adjacent sampler keys, inspired
-by the workflow of LANDR's sampler (not its interface or proprietary assets).
+**Slicing**
+- Transient, grid or manual cuts.
+- A guess at the kind of each hit.
+- Order or General MIDI kit layouts, and beat positions for MIDI patterns.
 
-- Compute versioned compact feature vectors (e.g. timbre/MFCC, spectral
-  envelope, transient character, pitch, duration) or evaluate an audio
-  embedding model. Keep vector normalization and provenance.
-- Index independent of local audio; query against all or available-only,
-  filter by pack, category, note, length, BPM etc. Start with exact vector
-  distance for a narrow filtered pool before considering ANN/vector extension.
-- `samplib similar SAMPLE_ID --local --limit 50 --type oneshot` (proposed).
-- `samplib instrument vary SAMPLE_ID --keys 16 --seed 42 --similarity 0.8
-  --mapping kit --dry-run` (proposed). Seeded random selection from filtered
-  nearest neighbors, no repeats, optional diversity threshold. Return candidate
-  distances, assignments and selection rationale. Save seed and chosen sample
-  IDs to reproduce an instrument. Preview/replace individual selections, then
-  generate SFZ. For pitched material, allow root-aware mapping and optional
-  pitch correction; kit mode always maps each sample to its own key. Offer
-  multiple strategies: tight similarity, exploration, matching transients,
-  same pitch, spread across pitch. No audio modification by default.
-- Audio fingerprints/exact content duplicate detection, then near-duplicates.
-- Similarity-based multi-sample selection must never silently use an offline
-  file for exports. A catalogue search may show offline neighbors for later
-  retrieval, but actual instrument generation verifies availability.
+## Next
 
-## v0.4 — Sample transforms and creative utilities
+1. **Better listening.** Classify one-shots by sound where names say nothing,
+   detect loops that are not labelled as loops, and improve key detection for
+   short loops (currently given only when clear). Measure pitch and cents for
+   tonal one-shots. Keep every result versioned with its confidence.
+2. **Similarity you can steer.** Weights for timbre against rhythm, "same pack"
+   or "anywhere" scopes, and a 2-D layout of a seed's neighbourhood for a
+   map-style browser, inspired by XO.
+3. **Varied instruments.** `instrument vary SEED --keys 16 --seed 42`: similar
+   but distinct sounds across keys, reproducible from the seed, with available
+   files only, then exported like any other mapping.
+4. **Getting audio into projects safely.** A command that copies the files a kit,
+   jam or project uses into a chosen folder, or into a managed audio pool on this
+   machine. It would record where each copy came from, so the catalogue still
+   knows the original. Never automatic, never a move.
+5. **Slicing extras.** Choke groups for hats, trimming silence, and exporting a
+   sliced kit to SFZ with per-region offsets.
+6. **Ratings and notes,** if favourites and tags are not enough.
 
-Transient slicing with kit output, grid-based chops, optional silence
-trimming, gain/normalization, fades, tuning, loop finding/crossfades, round
-robin suggestions, automatic velocity estimates. Every edit generates a
-derived sample rather than overwriting an original. Record provenance and
-transform settings. Provide dry-run and waveform preview data.
+## Hardening
 
-## v0.5 — Catalogue portability and sync
+- More embedded metadata: ID3, BWF, iXML and vendor sidecars. Formats beyond WAV for headers and analysis.
+- Real ConvertWithMoss versions and formats on macOS and Windows; parse patch references instead of inferring them.
+- Large catalogues: streamed results, batched writes, cancellation and resume, scan summaries.
+- Missing, archived and cloud-placeholder files, and conflicting copies across roots. Never remove records automatically.
 
-Current users copy a consistent SQLite snapshot between hosts when necessary.
-No need for a server or shared writable database.
-Future merge/sync over SSH/scp or a local exchange file. Stable logical path IDs
-already permit deterministic reconciliation. Add persistent library UUIDs or
-document immutable logical IDs; add per-record revision metadata, per-machine
-IDs, edit timestamps and tombstones for explicit removals. Keep inferred
-metadata separate from manual edits; design field-level merge with conflict
-report, no last-write-wins deletion on missing local files. Export versioned
-changes or reconcile two complete snapshots; start with dry-run and backup.
-Share rules and saved searches, but leave root mappings, executable paths and
-machine-specific state local. Do not copy a live SQLite database while open.
+## Later
 
-## v0.6 — GUI
+- Catalogue sync between machines, as a merge over SSH or an exchange file rather than a shared live database. Manual edits are kept separate from inferred values, conflicts are reported, and nothing is deleted because a file is missing locally. Rules and saved searches are shared; root mappings stay per machine.
+- Optional external analysers (aubio, Essentia, FFmpeg), if their accuracy beats the built-in measures enough to justify the install.
+- Sample transforms that write new files: trims, fades, tuning, loop points. Each records where it came from, and originals are never touched.
 
-A separate UI consuming CLI JSON or shared C# services. Fast faceted search,
-offline indicator, source pack retrieval, audition and tempo sync, waveform
-and transient views, drag and drop to REAPER, instrument candidate browse,
-key/velocity grid editing, one-click SFZ exports and similarity-driven
-random sampler construction. The GUI must not own business logic or require
-reindexing. Consider Avalonia, a local web UI or another lightweight cross-
-platform toolkit when the interaction model is clearer.
+## Not planned
 
-## Architectural non-goals
-
-No commercial product requirements, proprietary playback engine, cloud-only
-dependency, forced renaming, server/ORM/DI framework, exact recreation of
-another product's proprietary UI, premature ANN index or GPU prerequisite.
+Commercial distribution, a playback engine, cloud dependencies, forced
+renaming, a server, ORM or DI framework, copies of other products' interfaces,
+or GPU requirements.

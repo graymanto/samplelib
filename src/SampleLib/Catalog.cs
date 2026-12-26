@@ -44,6 +44,9 @@ public sealed class Catalog : IDisposable
                 INSERT INTO search_index(rowid,name,relative,instrument,tags) VALUES(new.rowid,new.name,new.relative,new.instrument,new.tags); END;
             CREATE TABLE IF NOT EXISTS conversions(signature TEXT PRIMARY KEY, output TEXT NOT NULL, created TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS patch_maps(id TEXT PRIMARY KEY, signature TEXT NOT NULL, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS analysis(id TEXT PRIMARY KEY, signature TEXT NOT NULL, version INTEGER NOT NULL,
+               content TEXT NOT NULL, bpm REAL, musical_key TEXT, features TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ix_analysis_content ON analysis(content);
             PRAGMA user_version=1;
             """
         );
@@ -187,6 +190,7 @@ public sealed class Catalog : IDisposable
             Velocity = Int("velocity", s.Velocity),
             RoundRobin = Int("rr", s.RoundRobin),
             Confidence = o.ContainsKey("type") ? 1 : s.Confidence,
+            Favourite = o.ContainsKey("favourite"),
             Evidence =
                 o.Count > 0 ? s.Evidence + "; manual: " + string.Join(",", o.Keys) : s.Evidence,
         };
@@ -198,7 +202,7 @@ public sealed class Catalog : IDisposable
             throw new ArgumentException("Use at least four hex digits of the sample ID");
 
         var matches = Read(
-                "SELECT s.body,o.body FROM samples s LEFT JOIN overrides o ON s.id=o.id WHERE s.id LIKE $id LIMIT 2",
+                SampleColumns + " WHERE s.id LIKE $id LIMIT 2",
                 ("$id", id + "%")
             )
             .ToList();
@@ -224,6 +228,7 @@ public sealed class Catalog : IDisposable
             "velocity",
             "rr",
             "group",
+            "favourite",
         ];
         if (!fields.Contains(field))
             throw new ArgumentException("Unknown metadata field");
@@ -241,6 +246,12 @@ public sealed class Catalog : IDisposable
                 && (!int.TryParse(value, out int n) || n < 0 || n > 127)
             )
                 throw new ArgumentException("Expected MIDI integer 0–127");
+            if (field == "favourite")
+            {
+                if (value is not ("yes" or "true" or "1"))
+                    throw new ArgumentException("Set favourite to yes, or remove it with --clear");
+                value = "yes";
+            }
             if (
                 field == "bpm"
                 && value != ""
@@ -284,6 +295,12 @@ public sealed class Catalog : IDisposable
         }
     }
 
+    // Columns every sample read selects: the record, its manual overrides and what analysis of the
+    // current file detected. Analysis of an older version of the file is ignored.
+    private const string SampleColumns =
+        "SELECT s.body,o.body,a.bpm,a.musical_key FROM samples s LEFT JOIN overrides o ON s.id=o.id "
+        + "LEFT JOIN analysis a ON a.id=s.id AND a.signature=(s.size||':'||s.modified)";
+
     private IEnumerable<Sample> Read(string sql, params (string, object?)[] args)
     {
         using var c = Cmd(sql, args);
@@ -291,9 +308,8 @@ public sealed class Catalog : IDisposable
 
         while (r.Read())
         {
-            var item = JsonSerializer.Deserialize<Sample>(r.GetString(0), Util.Json)!;
-            yield return Apply(
-                item,
+            var item = Apply(
+                JsonSerializer.Deserialize<Sample>(r.GetString(0), Util.Json)!,
                 r.IsDBNull(1)
                     ? new()
                     : JsonSerializer.Deserialize<Dictionary<string, string>>(
@@ -301,6 +317,18 @@ public sealed class Catalog : IDisposable
                         Util.Json
                     )!
             );
+            List<string> detected = [];
+            if (item.Bpm == null && !r.IsDBNull(2))
+            {
+                item = item with { Bpm = r.GetDouble(2), Evidence = item.Evidence + "; detected tempo" };
+                detected.Add("bpm");
+            }
+            if (string.IsNullOrEmpty(item.Key) && !r.IsDBNull(3))
+            {
+                item = item with { Key = r.GetString(3), Evidence = item.Evidence + "; detected key" };
+                detected.Add("key");
+            }
+            yield return detected.Count > 0 ? item with { Detected = detected } : item;
         }
     }
 
@@ -342,6 +370,15 @@ public sealed class Catalog : IDisposable
                 _ => null,
             };
 
+            // Detected tempo and key stand in where the sample has none of its own.
+            string Column(string c) =>
+                c switch
+                {
+                    "bpm" => "COALESCE(s.bpm,a.bpm)",
+                    "musical_key" => "COALESCE(NULLIF(s.musical_key,''),a.musical_key)",
+                    _ => "s." + c,
+                };
+
             if (column is "note" or "bpm" or "duration" or "channels")
             {
                 if (value.Contains(".."))
@@ -350,7 +387,7 @@ public sealed class Catalog : IDisposable
                     if (parts.Length != 2)
                         throw new ArgumentException("Invalid range");
 
-                    clause = $"s.{column} BETWEEN {param} AND {param}b";
+                    clause = $"{Column(column)} BETWEEN {param} AND {param}b";
                     args.Add((param, double.Parse(parts[0], CultureInfo.InvariantCulture)));
                     args.Add((param + "b", double.Parse(parts[1], CultureInfo.InvariantCulture)));
                 }
@@ -358,7 +395,7 @@ public sealed class Catalog : IDisposable
                 {
                     var m = Regex.Match(value, @"^(>=|<=|>|<|=)?(.+)$");
                     clause =
-                        $"s.{column} {(m.Groups[1].Success ? m.Groups[1].Value : "=")} {param}";
+                        $"{Column(column)} {(m.Groups[1].Success ? m.Groups[1].Value : "=")} {param}";
                     args.Add(
                         (param, double.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture))
                     );
@@ -366,8 +403,18 @@ public sealed class Catalog : IDisposable
             }
             else if (column != null)
             {
-                clause = $"s.{column} = {param} COLLATE NOCASE";
+                clause = $"{Column(column)} = {param} COLLATE NOCASE";
                 args.Add((param, value));
+            }
+            else if (field is "fav" or "favourite" or "favorite")
+            {
+                bool yes = value.ToLowerInvariant() switch
+                {
+                    "yes" or "true" or "1" => true,
+                    "no" or "false" or "0" => false,
+                    _ => throw new ArgumentException("Use fav:yes or fav:no"),
+                };
+                clause = (yes ? "" : "NOT ") + "EXISTS(SELECT 1 FROM overrides f WHERE f.id=s.id AND json_extract(f.body,'$.favourite') IS NOT NULL)";
             }
             else if (field == "pack")
             {
@@ -392,7 +439,7 @@ public sealed class Catalog : IDisposable
         }
 
         return Read(
-            "SELECT s.body,o.body FROM samples s LEFT JOIN overrides o ON s.id=o.id"
+            SampleColumns
                 + (where.Count > 0 ? " WHERE " + string.Join(" AND ", where) : "")
                 + " ORDER BY "
                 + order,
@@ -476,6 +523,49 @@ public sealed class Catalog : IDisposable
         );
         dst.Open();
         db.BackupDatabase(dst);
+    }
+
+    public static string Signature(Sample s) => s.Size + ":" + s.Modified;
+
+    // Samples whose current file has no analysis at this version.
+    public HashSet<string> Analysed()
+    {
+        using var c = Cmd(
+            "SELECT a.id FROM analysis a JOIN samples s ON s.id=a.id AND a.signature=(s.size||':'||s.modified) WHERE a.version=$v",
+            ("$v", Analysis.Version)
+        );
+        using var r = c.ExecuteReader();
+        var result = new HashSet<string>();
+        while (r.Read())
+            result.Add(r.GetString(0));
+        return result;
+    }
+
+    public void SaveAnalysis(Sample s, Analysis.Result result) =>
+        Execute(
+            "INSERT OR REPLACE INTO analysis VALUES($id,$sig,$v,$content,$bpm,$key,$features)",
+            ("$id", s.Id),
+            ("$sig", Signature(s)),
+            ("$v", Analysis.Version),
+            ("$content", result.Content),
+            ("$bpm", result.Bpm),
+            ("$key", result.Key),
+            ("$features", JsonSerializer.Serialize(result.Features))
+        );
+
+    public sealed record Measured(string Content, double[] Features);
+
+    // Fingerprints and feature vectors of the current files, by sample ID.
+    public Dictionary<string, Measured> Measurements()
+    {
+        using var c = Cmd(
+            "SELECT a.id,a.content,a.features FROM analysis a JOIN samples s ON s.id=a.id AND a.signature=(s.size||':'||s.modified)"
+        );
+        using var r = c.ExecuteReader();
+        var result = new Dictionary<string, Measured>();
+        while (r.Read())
+            result[r.GetString(0)] = new(r.GetString(1), JsonSerializer.Deserialize<double[]>(r.GetString(2)) ?? []);
+        return result;
     }
 
     public void Dispose() => db.Dispose();

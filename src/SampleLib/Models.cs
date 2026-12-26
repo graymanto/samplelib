@@ -7,6 +7,8 @@ namespace SampleLib;
 
 public sealed record Library(string Id, string Name, string? Source = null);
 
+public sealed record SavedSearch(string Name, string Query);
+
 public sealed record RootMap(string Library, string Path, string Prefix = "");
 
 public sealed record Rule(
@@ -26,6 +28,7 @@ public sealed class Settings
         OperatingSystem.IsWindows() ? "ConvertWithMossCLI.exe" : "ConvertWithMoss";
     public int MiddleCOctave { get; set; } = 4;
     public string? Output { get; set; }
+    public List<SavedSearch> Searches { get; set; } = [];
 }
 
 public sealed record AudioInfo(
@@ -64,7 +67,10 @@ public sealed record Sample(
     double Confidence,
     string Evidence,
     AudioInfo Audio,
-    string? Resolved = null
+    string? Resolved = null,
+    bool Favourite = false,
+    // Values measured by analysis because the name and headers gave none: "bpm", "key".
+    List<string>? Detected = null
 );
 
 public sealed record Candidate(

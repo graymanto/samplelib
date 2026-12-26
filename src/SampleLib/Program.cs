@@ -25,6 +25,7 @@ internal sealed class Arguments
         "instruments",
         "replace",
         "verbose",
+        "unique",
     };
     public List<string> Pos { get; } = [];
     private readonly Dictionary<string, string> options = new(StringComparer.Ordinal);
@@ -134,7 +135,7 @@ internal static class Cli
             """
             Search the catalogue. Use --patches to include sampler patches or --instruments to show candidates.
             Terms are ANDed. Quote phrases, prefix exclusions with -, and use trailing * for prefix matching.
-            Fields include type, library, pack, instrument, key, kind, note, bpm, duration, and channels.
+            Fields include type, library, pack, instrument, key, kind, note, bpm, duration, channels and fav (fav:yes).
             Example query: flute type:oneshot -distorted bpm:90..125 duration:>=1
 
             Text output columns, left to right
@@ -224,6 +225,43 @@ internal static class Cli
             "[QUERY] [--local]",
             "List the folders holding samples that match, with counts and the jam roles found in each."
         ),
+        (
+            "slice",
+            "ID|FILE [--mode transients|grid] [--sensitivity 0..1] [--division 1|2|4|8|16|32] [--at SECONDS,...]\n"
+                + "    [--layout order|kit|notes|sounds] [--distinct 0..1] [--start-note N] [--max N] [--bpm N]",
+            "Cut a loop into slices for a kit, without changing the file. Transients finds the hits (higher sensitivity\n"
+                + "finds quieter ones); grid cuts every 1/DIVISION note. --at gives the slice starts in seconds instead.\n"
+                + "Each slice has its start and end, its pitch when it has one clear note (hz, pitch), a guess at its kind\n"
+                + "(kick, snare, hat, open hat, percussion; or for a tonal loop, note or other), a note (every slice in\n"
+                + "order from --start-note; with --layout kit, one or two distinct hits of each kind on General MIDI drum\n"
+                + "notes, every other slice playing the closest of them; with --layout notes, each pitch on its own MIDI\n"
+                + "note, slices without one left out; with --layout sounds, each distinct sound on its own note from\n"
+                + "--start-note, every other slice playing the closest; higher --distinct tells more sounds apart) and,\n"
+                + "with a tempo, its beat in the loop for a\n"
+                + "MIDI pattern."
+        ),
+        (
+            "analyze",
+            "[QUERY] [--limit N] [--force]",
+            "Measure the audio of local samples that have no analysis yet (or all with --force): a sound profile\n"
+                + "for similar, a fingerprint for duplicates, and a tempo and key for loops whose names give none.\n"
+                + "--limit analyses at most N, so a caller can show progress; remaining says how many are left."
+        ),
+        (
+            "similar",
+            "--to ID[,ID...] [QUERY] [--local] [--limit N]",
+            "Samples that sound like each given sample, closest first, among those matching QUERY. Without a type\n"
+                + "in the query, loops find loops and other samples find non-loops. Exact copies are left out.\n"
+                + "Samples are analysed when first needed; run analyze to prepare the rest."
+        ),
+        (
+            "duplicates",
+            "[QUERY] [--local] [--limit N]",
+            "Groups of analysed samples with identical audio, such as the same file shipped in two packs."
+        ),
+        ("saved list", "", "List saved searches."),
+        ("saved add", "NAME QUERY", "Save a search under NAME, replacing one of the same name."),
+        ("saved remove", "NAME", "Remove a saved search."),
         (
             "convert",
             """
@@ -398,6 +436,17 @@ internal static class Cli
             List<Sample> Pool(string query) =>
                 Resolve(catalog.Search(query)).Where(MatchLocal).ToList();
 
+            // One of each set of identical files, preferring a copy on this machine.
+            List<Sample> Unique(List<Sample> rows)
+            {
+                var measured = catalog.Measurements();
+                return rows.OrderBy(s => s.Resolved == null)
+                    .DistinctBy(s => measured.TryGetValue(s.Id, out var m) && m.Content.Length > 0 ? m.Content : s.Id)
+                    .OrderBy(s => s.Library)
+                    .ThenBy(s => s.Relative, StringComparer.Ordinal)
+                    .ToList();
+            }
+
             // --library and --folder narrow to one folder and everything below it.
             (List<Sample> Rows, string? Folder) InFolder(List<Sample> rows)
             {
@@ -496,6 +545,15 @@ internal static class Cli
                 }
 
                 return result.DistinctBy(x => x.Resolved).ToList();
+            }
+
+            // A catalogue ID (or unambiguous prefix), or the path of an audio file.
+            Sample OneSample(string text)
+            {
+                if (File.Exists(text))
+                    return FromPaths([text]).FirstOrDefault(s => s.Kind == "audio")
+                        ?? throw new ArgumentException("Not an audio file: " + text);
+                return locations.Resolve(catalog.Get(text));
             }
 
             void ShowSamples(IEnumerable<Sample> source)
@@ -718,7 +776,7 @@ internal static class Cli
                         case "random":
                             a.Validate("local", "seed", "per-role", "library", "folder");
                             var kitQuery = string.Join(" ", a.Pos.Skip(2));
-                            var (kitRows, folder) = InFolder(Pool(kitQuery));
+                            var (kitRows, folder) = InFolder(Unique(Pool(kitQuery)));
                             var random = Kits.Random(kitRows, kitQuery.Trim().Length > 0 || folder != null, Seed(), a.Int("per-role", 16));
                             if (folder is { Length: > 0 })
                                 random = random with { Scope = Regex.Replace(folder.Split('/')[^1], @"\s*\([0-9a-f]{8,}\)$", "") };
@@ -745,11 +803,173 @@ internal static class Cli
                     return 0;
                 case "jam":
                     a.Validate("local", "seed", "per-role", "bpm", "key", "library", "folder");
-                    Print(Jam.Suggest(InFolder(Pool(string.Join(" ", a.Pos.Skip(1)))).Rows, a.Opt("bpm"), a.Opt("key"), Seed(), a.Int("per-role", 16)));
+                    Print(Jam.Suggest(InFolder(Unique(Pool(string.Join(" ", a.Pos.Skip(1))))).Rows, a.Opt("bpm"), a.Opt("key"), Seed(), a.Int("per-role", 16)));
                     return 0;
                 case "folders":
                     a.Validate("local");
                     Print(Folders.Tree(Pool(string.Join(" ", a.Pos.Skip(1)))));
+                    return 0;
+                case "analyze":
+                case "analyse":
+                    {
+                        a.Validate("limit", "force");
+                        var rows = Resolve(catalog.Search(string.Join(" ", a.Pos.Skip(1)))).ToList();
+                        var done = a.Has("force") ? [] : catalog.Analysed();
+                        var todo = rows.Where(s => !done.Contains(s.Id)).ToList();
+                        var local = todo.Where(s => s.Resolved != null).ToList();
+                        var batch = local.Take(a.Opt("limit") != null ? Limit() : int.MaxValue).ToList();
+                        int analysed = 0,
+                            failed = 0;
+                        foreach (var chunk in batch.Chunk(200))
+                        {
+                            var results = Analysis.RunAll(chunk);
+                            catalog.Begin();
+                            try
+                            {
+                                // A file that cannot be analysed is recorded too, so it is not retried every run.
+                                foreach (var (sample, result) in results)
+                                {
+                                    catalog.SaveAnalysis(sample, result ?? new("", [], null, null));
+                                    if (result == null)
+                                        failed++;
+                                    else
+                                        analysed++;
+                                }
+                                catalog.Commit();
+                            }
+                            catch
+                            {
+                                catalog.Rollback();
+                                throw;
+                            }
+                            if (batch.Count > 200)
+                                Console.Error.WriteLine($"Analysed {analysed + failed} of {batch.Count}");
+                        }
+                        Print(
+                            new
+                            {
+                                analysed,
+                                failed,
+                                remaining = local.Count - batch.Count,
+                                offline = todo.Count - local.Count,
+                                total = rows.Count,
+                            }
+                        );
+                        return 0;
+                    }
+                case "similar":
+                    {
+                        a.Validate("to", "local", "limit");
+                        var measured = catalog.Measurements();
+                        var seeds = a.Req("to").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(id => locations.Resolve(catalog.Get(id))).ToList();
+                        // A seed not analysed yet is measured now, if it is on this machine.
+                        var fresh = seeds.Where(s => !measured.ContainsKey(s.Id) && s.Resolved != null).DistinctBy(s => s.Id).ToList();
+                        if (fresh.Count > 0)
+                        {
+                            catalog.Begin();
+                            foreach (var (sample, result) in Analysis.RunAll(fresh))
+                            {
+                                catalog.SaveAnalysis(sample, result ?? new("", [], null, null));
+                                if (result != null)
+                                    measured[sample.Id] = new(result.Content, result.Features);
+                            }
+                            catalog.Commit();
+                        }
+                        var space = new Analysis.Space(measured.Values.Select(m => m.Features));
+                        var simQuery = string.Join(" ", a.Pos.Skip(1));
+                        bool typed = Regex.IsMatch(simQuery, @"(?<![\w-])type:");
+                        var pool = Pool(simQuery).Where(s => measured.TryGetValue(s.Id, out var m) && m.Features.Length > 0).ToList();
+                        int simLimit = a.Opt("limit") != null ? Limit() : 30;
+                        Print(
+                            seeds.Select(seed =>
+                            {
+                                if (!measured.TryGetValue(seed.Id, out var own) || own.Features.Length == 0)
+                                    return new
+                                    {
+                                        id = seed.Id,
+                                        name = seed.Name,
+                                        error = (string?)(seed.Resolved == null ? "The sample is not on this machine, so it cannot be measured" : "The sample's audio could not be measured"),
+                                        matches = new List<object>(),
+                                    };
+                                var seen = new HashSet<string> { own.Content };
+                                var matches = pool.Where(s => s.Id != seed.Id && (typed || (s.Type == "loop") == (seed.Type == "loop")))
+                                    .Select(s => (s, d: space.Distance(own.Features, measured[s.Id].Features)))
+                                    .OrderBy(x => x.d)
+                                    .Where(x => seen.Add(measured[x.s.Id].Content))
+                                    .Take(simLimit)
+                                    .Select(x => (object)new { sample = x.s, distance = Math.Round(x.d, 3), similarity = Math.Round(Math.Max(0, 1 - x.d / space.Scale), 3) })
+                                    .ToList();
+                                return new { id = seed.Id, name = seed.Name, error = (string?)null, matches };
+                            })
+                        );
+                        return 0;
+                    }
+                case "duplicates":
+                    {
+                        a.Validate("local", "limit");
+                        var measured = catalog.Measurements();
+                        Print(
+                            Pool(string.Join(" ", a.Pos.Skip(1)))
+                                .Where(s => measured.TryGetValue(s.Id, out var m) && m.Content.Length > 0)
+                                .GroupBy(s => measured[s.Id].Content)
+                                .Where(g => g.Count() > 1)
+                                .Select(g => new { content = g.Key, samples = g.ToList() })
+                                .Take(a.Opt("limit") != null ? Limit() : int.MaxValue)
+                        );
+                        return 0;
+                    }
+                case "saved":
+                    switch (a.At(1))
+                    {
+                        case "list":
+                            a.Validate();
+                            break;
+                        case "add":
+                            a.Validate();
+                            var savedName = a.At(2).Trim();
+                            var savedQuery = string.Join(" ", a.Pos.Skip(3)).Trim();
+                            if (savedName.Length == 0 || savedQuery.Length == 0)
+                                throw new ArgumentException("Give a name and a query");
+                            settings.Searches.RemoveAll(x => x.Name.Equals(savedName, StringComparison.OrdinalIgnoreCase));
+                            settings.Searches.Add(new(savedName, savedQuery));
+                            Save();
+                            break;
+                        case "remove":
+                            a.Validate();
+                            if (settings.Searches.RemoveAll(x => x.Name.Equals(a.At(2), StringComparison.OrdinalIgnoreCase)) == 0)
+                                throw new ArgumentException("No saved search named " + a.At(2));
+                            Save();
+                            break;
+                        default:
+                            throw new ArgumentException("Unknown saved verb");
+                    }
+                    Print(settings.Searches);
+                    return 0;
+                case "slice":
+                    a.Validate("mode", "sensitivity", "division", "at", "layout", "start-note", "max", "bpm", "distinct");
+                    var sliceSource = OneSample(a.At(1));
+                    if (sliceSource.Resolved == null)
+                        throw new IOException("The sample is not available on this machine");
+                    var decoded = Audio.Read(sliceSource.Resolved, 600)
+                        ?? throw new IOException("Only PCM and float WAV files can be sliced");
+                    var ci = CultureInfo.InvariantCulture;
+                    Print(
+                        Slicer.Run(
+                            sliceSource,
+                            decoded,
+                            new(
+                                a.Opt("mode") ?? "transients",
+                                a.Opt("sensitivity") is { } sens ? double.Parse(sens, ci) : 0.5,
+                                a.Int("division", 16),
+                                a.Opt("at")?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(t => double.Parse(t, ci)).ToList(),
+                                a.Opt("layout") ?? "order",
+                                a.Int("max", 64),
+                                a.Int("start-note", 36),
+                                a.Opt("bpm") is { } given ? double.Parse(given, ci) : null,
+                                a.Opt("distinct") is { } distinct ? double.Parse(distinct, ci) : 0.5
+                            )
+                        )
+                    );
                     return 0;
                 case "search":
                     a.Validate("local", "offline", "limit", "patches", "instruments");

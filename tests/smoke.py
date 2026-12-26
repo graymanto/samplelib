@@ -31,6 +31,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "rule", "rule add", "rule list", "discover", "instrument",
         "instrument show", "instrument build", "convert", "rename", "rename plan",
         "rename apply", "catalog", "catalog stats", "catalog export", "catalog import",
+        "slice", "analyze", "similar", "duplicates", "saved", "saved add", "saved list", "saved remove",
     ):
         for flag in ("--help", "-h"):
             result = subprocess.run(
@@ -392,5 +393,162 @@ shutil.copyfile(sample, target / 'Drum Samples' / 'Hit _ Run.wav')
         drum = invoke(home, "discover")[0]
         assert drum["layout"] == "pads" and drum["samples"][0]["relative"] == "Pack/WAV/Hits/Hit & Run.wav", drum
         assert not (home / "generated").exists()
+
+# Slicing, analysis, similarity, duplicates, favourites and saved searches on synthetic audio.
+def render(path, seconds, events, rate=44100):
+    """events: (start seconds, kind) with kind kick, snare, hat, or ("tone", hz, length)."""
+    import math, random, struct
+    rnd = random.Random(7)
+    out = [0.0] * int(seconds * rate)
+    for start, kind in events:
+        at = int(start * rate)
+        if isinstance(kind, tuple):
+            _, hz, length = kind
+            for i in range(int(length * rate)):
+                if at + i < len(out):
+                    out[at + i] += 0.25 * math.sin(2 * math.pi * hz * i / rate) * min(1, i / 200) * min(1, (length * rate - i) / 400)
+            continue
+        length = {"kick": 0.3, "snare": 0.2, "hat": 0.05}[kind]
+        prev = 0.0
+        for i in range(int(length * rate)):
+            t = i / rate
+            if kind == "kick":
+                v = 0.9 * math.sin(2 * math.pi * (50 + 120 * math.exp(-t * 30)) * t) * math.exp(-t * 9)
+            elif kind == "snare":
+                v = (0.5 * (rnd.random() * 2 - 1) + 0.4 * math.sin(2 * math.pi * 190 * t)) * math.exp(-t * 22)
+            else:
+                n = rnd.random() * 2 - 1
+                v = 0.45 * (n - prev) * math.exp(-t * 70)
+                prev = n
+            if at + i < len(out):
+                out[at + i] += v
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(rate)
+        f.writeframes(b"".join(struct.pack("<h", int(max(-1, min(1, v)) * 32000)) for v in out))
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = pathlib.Path(tmp); root = base / "store"; home = base / "app"
+    beat = 0.5  # 120 BPM
+    groove = []
+    for b in range(8):
+        groove.append((b * beat, "kick" if b % 2 == 0 else "snare"))
+        groove.append((b * beat + beat / 2, "hat"))
+    render(root / "Beats" / "Loops" / "Synth_Beat_120.wav", 4, groove)
+    render(root / "Beats" / "Loops" / "Mystery_Groove_Loop.wav", 4, groove)
+    # Four on the floor with a snare on top of every other kick: the layered hits are the loudest.
+    layered = [(b * beat, "kick") for b in range(8)] + [(b * beat, "snare") for b in range(1, 8, 2)]
+    render(base / "Loose" / "Layered_Beat.wav", 4, layered)
+    # A melody, A3 C4 E4 A3, outside the library like the layered beat.
+    # A louder F#4 over a D4 drone: together they repeat at D2, which is not a note that sounds.
+    render(base / "Loose" / "Drone_Line.wav", 2, [(0, ("tone", 293.66, 2))] + [(t, ("tone", 369.99, 0.5)) for t in (0.5, 0.5, 1.0, 1.0, 1.5, 1.5)])
+    render(base / "Loose" / "Melody_Line.wav", 2, [(i * 0.5, ("tone", hz, 0.5)) for i, hz in enumerate([220, 261.63, 329.63, 220])])
+    render(root / "Hits" / "Kick_Deep.wav", 0.4, [(0, "kick")])
+    render(root / "Hits" / "Kick_Round.wav", 0.4, [(0.004, "kick")])
+    render(root / "Hits" / "Hat_Tight.wav", 0.2, [(0, "hat")])
+    copy = root / "Other Pack" / "Hits" / "Kick_Deep_Copy.wav"
+    copy.parent.mkdir(parents=True); shutil.copyfile(root / "Hits" / "Kick_Deep.wav", copy)
+    invoke(home, "init")
+    invoke(home, "library", "add", "syn", "--root", root)
+    invoke(home, "scan")
+    loop = invoke(home, "search", "synth beat")[0]
+    assert loop["bpm"] == 120 and loop["type"] == "loop", loop
+
+    # Every hit becomes a slice that starts on it, with its beat for a pattern.
+    sliced = invoke(home, "slice", loop["id"])
+    starts = [x["start"] for x in sliced["slices"]]
+    assert len(starts) == 16, sliced
+    assert all(abs(t - e[0]) < 0.012 for t, e in zip(starts, groove)), starts
+    assert sliced["beats"] == 8 and [round(x["beat"] * 2) / 2 for x in sliced["slices"]] == [i / 2 for i in range(16)], sliced
+    kinds = [x["kind"] for x in sliced["slices"]]
+    assert kinds[0::4] == ["kick"] * 4 and kinds[1::2] == ["hat"] * 8, kinds
+    assert [x["note"] for x in sliced["slices"]] == list(range(36, 52)) and all(x["plays"] == x["note"] for x in sliced["slices"])
+    assert sliced["slices"][-1]["end"] == sliced["duration"]
+    # A kit keeps one of each kind of hit on General MIDI notes; every slice still plays one of them.
+    kit = invoke(home, "slice", loop["id"], "--layout", "kit")
+    notes = {x["note"] for x in kit["slices"] if x["note"] is not None}
+    assert {36, 42} <= notes and len(notes) < 16, kit
+    assert all(x["plays"] in notes for x in kit["slices"]), kit
+    assert all(x["plays"] == 36 for x in kit["slices"] if x["kind"] == "kick"), kit
+    # The kick pad gets a kick on its own, not the louder kick with a snare on it.
+    four = invoke(home, "slice", str(base / "Loose" / "Layered_Beat.wav"), "--layout", "kit", "--bpm", "120")
+    pad = next(x for x in four["slices"] if x["note"] == 36)
+    assert round(pad["beat"]) % 2 == 0, four
+    # Fewer hits at a low sensitivity; a grid; explicit starts; and the limit.
+    assert len(invoke(home, "slice", loop["id"], "--sensitivity", "0")["slices"]) <= 16
+    grid = invoke(home, "slice", loop["id"], "--mode", "grid", "--division", "4")
+    assert [round(x["start"], 2) for x in grid["slices"]] == [i * 0.5 for i in range(8)], grid
+    manual = invoke(home, "slice", loop["id"], "--at", "0,1,2.5")
+    assert [x["start"] for x in manual["slices"]] == [0, 1, 2.5] and manual["mode"] == "manual", manual
+    assert invoke(home, "slice", loop["id"], "--max", "4")["truncated"]
+    # A drum loop stays drums; a melody's slices are notes with their pitch, and the notes layout
+    # puts each pitch on its own MIDI note, the repeated A3 playing the first take of it.
+    assert not sliced["tonal"] and "note" not in kinds, sliced
+    melody = invoke(home, "slice", str(base / "Loose" / "Melody_Line.wav"), "--bpm", "120")
+    assert melody["tonal"] and [x["kind"] for x in melody["slices"]] == ["note"] * 4, melody
+    assert [x["pitch"] for x in melody["slices"]] == [57, 60, 64, 57], melody
+    assert abs(melody["slices"][1]["hz"] - 261.63) < 3, melody
+    notes = invoke(home, "slice", str(base / "Loose" / "Melody_Line.wav"), "--bpm", "120", "--layout", "notes")["slices"]
+    assert [x["plays"] for x in notes] == [57, 60, 64, 57] and sorted(x["note"] for x in notes if x["note"] is not None) == [57, 60, 64], notes
+    drone = invoke(home, "slice", str(base / "Loose" / "Drone_Line.wav"), "--at", "0,0.5,1,1.5")["slices"]
+    assert [x["pitch"] for x in drone] == [62, 66, 66, 66], drone
+    # Sounds: each distinct sound on its own note from C2, the rest playing the closest; more
+    # distinct finds at least as many.
+    sounds = invoke(home, "slice", loop["id"], "--layout", "sounds")["slices"]
+    own = sorted(x["note"] for x in sounds if x["note"] is not None)
+    assert own == list(range(36, 36 + len(own))) and 2 <= len(own) < 16 and all(x["plays"] in own for x in sounds), sounds
+    assert next(x for x in sounds if x["kind"] == "kick")["plays"] != next(x for x in sounds if x["kind"] == "hat")["plays"], sounds
+    more = invoke(home, "slice", loop["id"], "--layout", "sounds", "--distinct", "1")["slices"]
+    assert sum(x["note"] is not None for x in more) >= len(own), more
+    # Kit treats any loop as drums, so a melody still makes a kit.
+    melodyKit = invoke(home, "slice", str(base / "Loose" / "Melody_Line.wav"), "--layout", "kit")["slices"]
+    assert all(x["kind"] not in ("note", "other") for x in melodyKit) and any(x["note"] is not None for x in melodyKit), melodyKit
+    kick = invoke(home, "search", "kick deep -copy")[0]
+    invoke(home, "slice", kick["id"], "--mode", "grid", status=1)
+    invoke(home, "slice", loop["id"], "--layout", "wrong", status=1)
+    assert invoke(home, "slice", str(root / "Hits" / "Hat_Tight.wav"))["slices"][0]["kind"] == "hat"
+
+    # Analysis is incremental, finds the copy, and measures a tempo the name does not give.
+    first = invoke(home, "analyze", "--limit", "2")
+    assert first["analysed"] == 2 and first["remaining"] == 4, first
+    rest = invoke(home, "analyze")
+    assert rest["analysed"] == 4 and rest["remaining"] == 0, rest
+    assert invoke(home, "analyze")["analysed"] == 0
+    mystery = invoke(home, "search", "mystery")[0]
+    assert mystery["bpm"] == 120 and mystery["detected"] == ["bpm"] and "detected tempo" in mystery["evidence"], mystery
+    assert invoke(home, "search", "mystery bpm:119..121")
+    assert not invoke(home, "search", "synth beat")[0].get("detected"), "a named tempo is not replaced"
+    dupes = invoke(home, "duplicates")
+    assert len(dupes) == 2 and {len(g["samples"]) for g in dupes} == {2}, dupes
+    # Similar: the other kick before the hat, never the identical copy, loops only with loops.
+    similar = invoke(home, "similar", "--to", kick["id"])[0]
+    names = [m["sample"]["name"] for m in similar["matches"]]
+    assert names[0] == "Kick Round" and "Kick Deep Copy" not in names and "Synth Beat 120" not in names, similar
+    assert similar["matches"][0]["similarity"] > similar["matches"][-1]["similarity"]
+    pair = invoke(home, "similar", "--to", f"{kick['id'][:8]},{loop['id'][:8]}", "--limit", "1")
+    assert [len(p["matches"]) for p in pair] == [1, 0], pair  # the only other loop is an exact copy
+    typed = invoke(home, "similar", "--to", kick["id"], "type:loop")[0]["matches"]
+    assert typed and all(m["sample"]["type"] == "loop" for m in typed), typed  # a type in the query decides
+    # Jams and random kits use one copy of identical files.
+    jam = invoke(home, "jam", "--seed", "1")
+    assert len([x for l in jam["roles"].values() for x in l]) == 1, jam
+    picked = invoke(home, "kit", "random", "kick", "--seed", "1")["roles"]["kick"]
+    assert len(picked) == 2, picked
+
+    # Favourites and saved searches.
+    invoke(home, "sample", "set", kick["id"], "favourite", "yes")
+    assert [s["id"] for s in invoke(home, "search", "fav:yes")] == [kick["id"]]
+    assert invoke(home, "search", "fav:yes")[0]["favourite"] is True
+    assert kick["id"] not in [s["id"] for s in invoke(home, "search", "-fav:yes")]
+    assert invoke(home, "facets")["favourite"] == [{"label": "Favourites", "token": "fav:yes", "count": 1}]
+    invoke(home, "sample", "set", kick["id"], "favourite", "maybe", status=1)
+    invoke(home, "sample", "set", kick["id"], "favourite", "--clear")
+    assert invoke(home, "search", "fav:yes") == []
+    saved = invoke(home, "saved", "add", "Deep kicks", "kick", "deep")
+    assert saved == [{"name": "Deep kicks", "query": "kick deep"}], saved
+    assert invoke(home, "saved", "add", "deep KICKS", "kick", "-copy") == [{"name": "deep KICKS", "query": "kick -copy"}]
+    assert invoke(home, "saved", "list") == [{"name": "deep KICKS", "query": "kick -copy"}]
+    assert invoke(home, "saved", "remove", "Deep kicks") == []
+    invoke(home, "saved", "remove", "Deep kicks", status=1)
 
 print("Smoke tests passed")
