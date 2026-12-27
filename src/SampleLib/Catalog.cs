@@ -47,6 +47,8 @@ public sealed class Catalog : IDisposable
             CREATE TABLE IF NOT EXISTS analysis(id TEXT PRIMARY KEY, signature TEXT NOT NULL, version INTEGER NOT NULL,
                content TEXT NOT NULL, bpm REAL, musical_key TEXT, features TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ix_analysis_content ON analysis(content);
+            CREATE TABLE IF NOT EXISTS copies(path TEXT PRIMARY KEY, source TEXT NOT NULL, id TEXT, library TEXT,
+               relative TEXT, size INTEGER NOT NULL, hash TEXT NOT NULL, copied TEXT NOT NULL);
             PRAGMA user_version=1;
             """
         );
@@ -566,6 +568,51 @@ public sealed class Catalog : IDisposable
         while (r.Read())
             result[r.GetString(0)] = new(r.GetString(1), JsonSerializer.Deserialize<double[]>(r.GetString(2)) ?? []);
         return result;
+    }
+
+    // A sample by its library and path, or null when it is not catalogued.
+    public string? Find(string library, string relative) =>
+        Scalar(
+            "SELECT id FROM samples WHERE library=$lib AND relative=$rel",
+            ("$lib", library),
+            ("$rel", relative)
+        ) as string;
+
+    public sealed record CopyRecord(
+        string Path,
+        string Source,
+        string? Id,
+        string? Library,
+        string? Relative,
+        string Copied
+    );
+
+    public void RecordCopy(string path, string source, string? id, string? library, string? relative, long size, string hash) =>
+        Execute(
+            """
+            INSERT INTO copies VALUES($path,$source,$id,$lib,$rel,$size,$hash,$copied)
+            ON CONFLICT(path) DO UPDATE SET size=excluded.size,hash=excluded.hash,
+               id=COALESCE(copies.id,excluded.id),library=COALESCE(copies.library,excluded.library),
+               relative=COALESCE(copies.relative,excluded.relative)
+            """,
+            ("$path", path),
+            ("$source", source),
+            ("$id", id),
+            ("$lib", library),
+            ("$rel", relative),
+            ("$size", size),
+            ("$hash", hash),
+            ("$copied", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture))
+        );
+
+    public CopyRecord? CopyOrigin(string path)
+    {
+        using var c = Cmd("SELECT path,source,id,library,relative,copied FROM copies WHERE path=$path", ("$path", path));
+        using var r = c.ExecuteReader();
+        if (!r.Read())
+            return null;
+        string? Text(int i) => r.IsDBNull(i) ? null : r.GetString(i);
+        return new(r.GetString(0), r.GetString(1), Text(2), Text(3), Text(4), r.GetString(5));
     }
 
     public void Dispose() => db.Dispose();

@@ -28,6 +28,7 @@ public sealed class Settings
         OperatingSystem.IsWindows() ? "ConvertWithMossCLI.exe" : "ConvertWithMoss";
     public int MiddleCOctave { get; set; } = 4;
     public string? Output { get; set; }
+    public string? Pool { get; set; }  // the shared folder copies go to for every project
     public List<SavedSearch> Searches { get; set; } = [];
 }
 

@@ -39,28 +39,34 @@ here first.
 
 **Slicing**
 - Transient, grid or manual cuts.
-- A guess at the kind of each hit.
-- Order or General MIDI kit layouts, and beat positions for MIDI patterns.
+- A guess at the kind of each hit: kick, snare, hat, open hat or percussion for drums; note or other for tonal loops.
+- Pitch per slice (YIN, checked against the spectrum so a melody over a drone is not read as their common low note), and whether a loop is tonal.
+- Layouts: every slice in order, a General MIDI kit, each pitch on its own note (`notes`), or each distinct sound on its own note from C2 (`sounds`, with `--distinct`).
+- Beat positions for MIDI patterns.
+
+- Cuts where the pitch changes in tonal loops, and where each slice's sound ends (`tail`).
+
+**Copies**
+- `copy` puts sample files in a project folder or the shared pool, reusing identical audio, and `origin` traces a copy back to its sample.
+
+**Map**
+- `map` lays a seed and its nearest sounds out on a plane by how alike they sound (classical scaling over the similarity distances).
 
 ## Next
 
 1. **Better listening.** Classify one-shots by sound where names say nothing,
    detect loops that are not labelled as loops, and improve key detection for
-   short loops (currently given only when clear). Measure pitch and cents for
-   tonal one-shots. Keep every result versioned with its confidence.
-2. **Similarity you can steer.** Weights for timbre against rhythm, "same pack"
-   or "anywhere" scopes, and a 2-D layout of a seed's neighbourhood for a
-   map-style browser, inspired by XO.
+   short loops (currently given only when clear). Store pitch and cents for
+   tonal one-shots in the catalogue (slices already measure them). Keep every
+   result versioned with its confidence.
+2. **Similarity you can steer.** Weights for timbre against rhythm, and "same
+   pack" or "anywhere" scopes, for both `similar` and `map`.
 3. **Varied instruments.** `instrument vary SEED --keys 16 --seed 42`: similar
    but distinct sounds across keys, reproducible from the seed, with available
    files only, then exported like any other mapping.
-4. **Getting audio into projects safely.** A command that copies the files a kit,
-   jam or project uses into a chosen folder, or into a managed audio pool on this
-   machine. It would record where each copy came from, so the catalogue still
-   knows the original. Never automatic, never a move.
-5. **Slicing extras.** Choke groups for hats, trimming silence, and exporting a
-   sliced kit to SFZ with per-region offsets.
-6. **Ratings and notes,** if favourites and tags are not enough.
+4. **Slicing extras.** Rendering slices to files of their own (for round robins
+   and samplers without offsets), recorded like copies.
+5. **Ratings and notes,** if favourites and tags are not enough.
 
 ## Hardening
 

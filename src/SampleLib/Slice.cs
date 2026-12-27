@@ -27,6 +27,7 @@ public static class Slicer
     // Note: where this slice sits on the pads (null when a kit uses another hit of its kind instead).
     // Plays: the note that sounds this slice, or the kit's closest hit, in a pattern; -1 for none.
     // Hz and Pitch: its fundamental and nearest MIDI note, when it has one clear pitch.
+    // Tail: where its sound ends, after which it is silent (48 dB below its peak) until the next cut.
     public sealed record Slice(
         int Index,
         double Start,
@@ -38,7 +39,8 @@ public static class Slicer
         double Level,
         double? Strength,
         double? Hz = null,
-        int? Pitch = null
+        int? Pitch = null,
+        double? Tail = null
     );
 
     public sealed record Result(
@@ -119,6 +121,32 @@ public static class Slicer
         var (reduced, rate) = Audio.Reduce(audio.Signal, audio.Rate, Rate);
         var (tonal16, rate16) = Audio.Reduce(audio.Signal, audio.Rate, 16000);
         double loudest = Math.Max(1e-9, Peak(audio));
+        var (slices, shapes) = Measure(starts);
+        string instrument = sample.Instrument ?? "";
+        bool tonal = Tonal(slices);
+
+        // A legato line has notes with no new attack: in a tonal loop found by its hits, a cut goes
+        // where the pitch moves to another steady note too.
+        if (tonal && o.Mode == "transients" && o.At is not { Count: > 0 })
+        {
+            var more = PitchChanges(tonal16, rate16, starts, duration).Select(t => ZeroCrossing(audio, t)).ToHashSet();
+            if (more.Count > 0)
+            {
+                var all = starts.Concat(more).Order().Take(o.Max).ToList();
+                var (cut, _) = Measure(all);
+                // A cut stays only when the note after it is a clear one other than the note before.
+                var kept = all.Where((t, k) => !more.Contains(t) || (k > 0 && cut[k].Pitch is { } p && cut[k - 1].Pitch is { } q && p != q)).ToList();
+                if (kept.Count > starts.Count)
+                {
+                    starts = kept;
+                    (slices, shapes) = Measure(starts);
+                    tonal = Tonal(slices);
+                }
+            }
+        }
+
+        (List<Slice>, List<double[]>) Measure(List<double> starts)
+        {
         var slices = new List<Slice>();
         var shapes = new List<double[]>();
         for (int i = 0; i < starts.Count; i++)
@@ -141,9 +169,12 @@ public static class Slicer
                     Math.Round(level, 1),
                     strengths.TryGetValue(start, out var s) ? Math.Round(s, 3) : null,
                     hz is { } f ? Math.Round(f, 2) : null,
-                    hz is { } g ? Math.Clamp(Pitch.Note(g), 0, 127) : null
+                    hz is { } g ? Math.Clamp(Pitch.Note(g), 0, 127) : null,
+                    Math.Round(Tail(audio, start, end), 5)
                 )
             );
+        }
+        return (slices, shapes);
         }
 
         // Tonal: named as an instrument other than a drum sound (bass, piano, synth…: chord loops
@@ -151,12 +182,14 @@ public static class Slicer
         // sound like a beat (two or more of kick, snare and hats); with no such name, at least two in
         // five slices hold one clear note. Its slices are then notes, or "other" for chords, noise and anything
         // without one pitch.
-        string instrument = sample.Instrument ?? "";
-        int pitched = slices.Count(x => x.Pitch != null);
-        bool beat = pitched * 5 < slices.Count * 2 && slices.Select(x => x.Kind).Where(k => k is "kick" or "snare" or "hat" or "open hat").Distinct().Count() >= 2;
-        bool tonal = Metadata.IsUnpitched(instrument) ? false
-            : instrument is not ("" or "unknown" or "fx") ? !beat
-            : pitched * 5 >= slices.Count * 2;
+        bool Tonal(List<Slice> slices)
+        {
+            int pitched = slices.Count(x => x.Pitch != null);
+            bool beat = pitched * 5 < slices.Count * 2 && slices.Select(x => x.Kind).Where(k => k is "kick" or "snare" or "hat" or "open hat").Distinct().Count() >= 2;
+            return Metadata.IsUnpitched(instrument) ? false
+                : instrument is not ("" or "unknown" or "fx") ? !beat
+                : pitched * 5 >= slices.Count * 2;
+        }
         // A kit treats every loop as drums, so a loop misjudged as tonal still makes one.
         if (tonal && o.Layout != "kit")
             slices = slices.Select(x => x with { Kind = x.Pitch != null ? "note" : "other" }).ToList();
@@ -404,6 +437,63 @@ public static class Slicer
                 if (k > 0 && k < x.Length && Math.Sign(x[k - 1]) != Math.Sign(x[k]))
                     return (double)k / audio.Rate;
         return Math.Min(time, (double)x.Length / audio.Rate);
+    }
+
+    // Where the sound between from and to ends: the last 5 ms that reaches 48 dB below its peak.
+    private static double Tail(Decoded audio, double from, double to)
+    {
+        int a = Math.Max(0, (int)(from * audio.Rate)),
+            b = Math.Min(audio.Signal.Length, (int)(to * audio.Rate)),
+            step = Math.Max(1, audio.Rate / 200);
+        double floor = Peak(audio, from, to) * Math.Pow(10, -48 / 20.0);
+        for (int end = b; end > a; end -= step)
+        {
+            int start = Math.Max(a, end - step);
+            for (int i = start; i < end; i++)
+                if (Math.Abs(audio.Signal[i]) > floor)
+                    return Math.Min(to, (double)end / audio.Rate);
+        }
+        return from;
+    }
+
+    // Times where a held note gives way to another held note (each steady for 160 ms) with no cut
+    // near: the notes of a legato line. Pitch is read every 40 ms over 80 ms.
+    private static List<double> PitchChanges(float[] signal, int rate, List<double> starts, double duration)
+    {
+        const double step = 0.04, span = 0.08, hold = 4;
+        var found = new List<double>();
+        for (int i = 0; i < starts.Count; i++)
+        {
+            double from = starts[i],
+                to = i + 1 < starts.Count ? starts[i + 1] : duration;
+            if (to - from < 0.3)
+                continue;
+            var notes = new List<(double Time, int? Note)>();
+            for (double t = from + 0.03; t + span <= to; t += step)
+                notes.Add((t, Pitch.Detect(signal, rate, t, t + span) is { } hz ? Pitch.Note(hz) : null));
+            // Runs of one note, then a change between two runs long enough to be held notes.
+            var runs = new List<(int Note, int First, int Count)>();
+            for (int k = 0; k < notes.Count; k++)
+            {
+                if (notes[k].Note is not { } n)
+                    continue;
+                if (runs.Count > 0 && runs[^1].Note == n && runs[^1].First + runs[^1].Count == k)
+                    runs[^1] = runs[^1] with { Count = runs[^1].Count + 1 };
+                else
+                    runs.Add((n, k, 1));
+            }
+            var held = runs.Where(r => r.Count >= hold).ToList();
+            for (int k = 1; k < held.Count; k++)
+            {
+                if (held[k].Note == held[k - 1].Note)
+                    continue;
+                // The new note starts between the end of the last frame of one and the first of the next.
+                double at = (notes[held[k - 1].First + held[k - 1].Count - 1].Time + notes[held[k].First].Time) / 2 + span / 2;
+                if (at - from > 0.08 && to - at > 0.08)
+                    found.Add(at);
+            }
+        }
+        return found;
     }
 
     private static double Peak(Decoded audio, double from = 0, double to = double.MaxValue)

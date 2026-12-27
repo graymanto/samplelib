@@ -112,11 +112,16 @@ samplib similar --to ID --local                       # closest first, with a si
 samplib similar --to ID "type:oneshot instrument:snare"
 samplib similar --to ID1,ID2 --limit 10               # one list per seed
 samplib duplicates --local                            # the same audio shipped twice
+samplib map ID                                        # it and its 80 nearest sounds on a plane
+samplib map ID "type:oneshot" --limit 150
 ```
 
 `similar` compares timbre, brightness, attack and decay, and for loops their
 rhythm. Unless the query names a type, loops find loops and one-shots find
-one-shots. Exact copies of the seed are left out. Treat it as a way of exploring
+one-shots. Exact copies of the seed are left out. `map` places the same
+neighbours on a plane (x and y from -1 to 1, the seed at 0,0) so that how far
+apart two sounds sit is as close as possible to how different they sound, for a
+browser to draw. Treat it as a way of exploring
 rather than a verdict. On a real library of about 5,000 samples, six in ten of a
 one-shot's ten nearest neighbours were the same instrument, against about one in
 eight by chance.
@@ -145,9 +150,14 @@ tonal loop's (`"tonal": true`) are `note` or `other` (chords, noise), except wit
 the note it finds has no energy of its own (two notes at once, such as a melody
 over a drone, repeat at a lower period that is not sounding), the strongest note
 in the spectrum with its own harmonics is used instead. A loop counts as tonal when
-it is catalogued as an instrument other than a drum sound, unless none of its
-slices has a clear note and they sound like a beat; with no sound in the
-catalogue, when at least two slices in five hold a clear note.
+it is catalogued as an instrument other than a drum sound, unless fewer than two
+slices in five hold a clear note and they sound like a beat (two or more of kick,
+snare and hats); with no sound in the catalogue, when at least two slices in five
+hold a clear note. In a tonal loop cut by its hits, a cut also goes where the
+pitch moves from one held note to another (each held for 160 ms) with no new
+attack, as in a legato line, and is kept only when the notes either side differ.
+Each slice also has a `tail`: where its sound ends (48 dB below its peak), so a
+front end can trim the silence before the next cut.
 With a tempo, it also gives the slice's beat in the loop, so a front end can write
 a MIDI pattern that replays the loop. The file itself is not touched.
 
@@ -274,6 +284,25 @@ samplib rename apply plan.json
 - **Instrument:** the name is searched first, then embedded text, then folders from the nearest outwards. Instruments are normalised to one name each, such as `hat` for hi hat, hihat and HH.
 - **Keys:** loop names that put a bare note after the tempo ("XRC 110 Db Harmonium Keys") are read as major keys.
 - **Other formats:** audio other than WAV is catalogued by name only, for now.
+
+## Copying audio for projects
+
+```sh
+samplib copy FILE... --to "My Song/Media/SampleLib"   # into a project's folder
+samplib copy FILE... --pool                           # into the shared pool
+samplib config set pool "~/Music/SampleLib Pool"
+samplib origin "My Song/Media/SampleLib/Kick 01.wav"  # where a copy came from
+```
+
+`copy` copies files so a project keeps working when a drive is disconnected or the
+project moves. The originals are never moved or changed. In a folder each file
+keeps its own name; the pool (HOME/pool unless set) keeps the library's own paths
+so every project shares one copy. A file with the same audio already there is
+reused, and another file with the same name is left alone while the copy takes
+"name 2". Every copy is recorded with the sample it came from, so `origin` (and a
+copy of a copy) can still find it. The reply lists each source, its copy and its
+status: `copied`, `existing`, `inside` (already in the folder) or `missing` (the
+command then exits with 2).
 
 ## Moving to another machine
 

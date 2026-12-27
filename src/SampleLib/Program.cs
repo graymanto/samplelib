@@ -26,6 +26,7 @@ internal sealed class Arguments
         "replace",
         "verbose",
         "unique",
+        "pool",
     };
     public List<string> Pos { get; } = [];
     private readonly Dictionary<string, string> options = new(StringComparer.Ordinal);
@@ -224,6 +225,28 @@ internal static class Cli
             "folders",
             "[QUERY] [--local]",
             "List the folders holding samples that match, with counts and the jam roles found in each."
+        ),
+        (
+            "copy",
+            "FILE... (--to DIR | --pool [--to DIR])",
+            "Copy sample files into a folder, such as a project's media folder, leaving the originals as they are.\n"
+                + "--pool copies into the shared pool by library and path (config set pool DIR; default HOME/pool), so\n"
+                + "every project can share one copy. Files with the same audio already there are reused; another file\n"
+                + "with the same name keeps it, and the copy gets \"name 2\". Each copy is recorded with the sample it\n"
+                + "came from (see origin). Prints source, copy, status (copied, existing, inside or missing) and the\n"
+                + "sample's id, library and relative path when catalogued."
+        ),
+        (
+            "map",
+            "ID [QUERY] [--limit N]",
+            "A sound and its nearest neighbours (80 by default, the same type as it unless QUERY names one), each\n"
+                + "with x and y from -1 to 1: the seed sits at 0,0, and sounds that sound alike sit close together.\n"
+                + "QUERY narrows the neighbours like a search. Needs the analysis that similar uses."
+        ),
+        (
+            "origin",
+            "FILE...",
+            "Where copies came from: the original file and the sample, or null for a file that is not a copy."
         ),
         (
             "slice",
@@ -621,6 +644,7 @@ internal static class Cli
                             converter = settings.Converter,
                             converterOnPath = converterPath != null,
                             converterPath,
+                            pool = settings.Pool ?? Path.Combine(home, "pool"),
                             roots = settings.Roots.Select(r => new
                             {
                                 r.Library,
@@ -643,6 +667,9 @@ internal static class Cli
                             break;
                         case "output":
                             settings.Output = Path.GetFullPath(a.At(3));
+                            break;
+                        case "pool":
+                            settings.Pool = Path.GetFullPath(a.At(3));
                             break;
                         case "middle-c-octave":
                             settings.MiddleCOctave = int.Parse(
@@ -904,6 +931,60 @@ internal static class Cli
                         );
                         return 0;
                     }
+                case "map":
+                    {
+                        // A seed and its nearest sounds, laid out so that how far apart they sit is how
+                        // different they sound.
+                        a.Validate("limit");
+                        var measured = catalog.Measurements();
+                        var seed = locations.Resolve(catalog.Get(a.At(1)));
+                        if (!measured.ContainsKey(seed.Id) && seed.Resolved != null)
+                        {
+                            catalog.Begin();
+                            foreach (var (sample, result) in Analysis.RunAll([seed]))
+                            {
+                                catalog.SaveAnalysis(sample, result ?? new("", [], null, null));
+                                if (result != null)
+                                    measured[sample.Id] = new(result.Content, result.Features);
+                            }
+                            catalog.Commit();
+                        }
+                        if (!measured.TryGetValue(seed.Id, out var own) || own.Features.Length == 0)
+                            throw new ArgumentException(
+                                seed.Resolved == null ? "The sample is not on this machine, so it cannot be measured" : "The sample's audio could not be measured"
+                            );
+                        var space = new Analysis.Space(measured.Values.Select(m => m.Features));
+                        var mapQuery = string.Join(" ", a.Pos.Skip(2));
+                        bool typed = Regex.IsMatch(mapQuery, @"(?<![\w-])type:");
+                        int count = a.Opt("limit") != null ? Math.Min(Limit(), 300) : 80;
+                        var seen = new HashSet<string> { own.Content };
+                        var near = Pool(mapQuery)
+                            .Where(s => s.Id != seed.Id && measured.TryGetValue(s.Id, out var m) && m.Features.Length > 0)
+                            .Where(s => typed || (s.Type == "loop") == (seed.Type == "loop"))
+                            .Select(s => (s, d: space.Distance(own.Features, measured[s.Id].Features)))
+                            .OrderBy(x => x.d)
+                            .Where(x => seen.Add(measured[x.s.Id].Content))
+                            .Take(count)
+                            .ToList();
+                        var layout = SoundMap.Layout(
+                            [own.Features, .. near.Select(x => measured[x.s.Id].Features)],
+                            space.Distance
+                        );
+                        Print(
+                            new
+                            {
+                                seed = new { sample = seed, x = layout[0].X, y = layout[0].Y },
+                                points = near.Select((x, i) => new
+                                {
+                                    sample = x.s,
+                                    x = layout[i + 1].X,
+                                    y = layout[i + 1].Y,
+                                    similarity = Math.Round(Math.Max(0, 1 - x.d / space.Scale), 3),
+                                }),
+                            }
+                        );
+                        return 0;
+                    }
                 case "duplicates":
                     {
                         a.Validate("local", "limit");
@@ -944,6 +1025,26 @@ internal static class Cli
                             throw new ArgumentException("Unknown saved verb");
                     }
                     Print(settings.Searches);
+                    return 0;
+                case "copy":
+                {
+                    a.Validate("to", "pool");
+                    var sources = a.Pos.Skip(1).ToList();
+                    if (sources.Count == 0)
+                        throw new ArgumentException("Name the files to copy");
+                    bool toPool = a.Has("pool");
+                    var to =
+                        a.Opt("to")
+                        ?? (toPool ? settings.Pool ?? Path.Combine(home, "pool") : throw new ArgumentException("Use --to DIR or --pool"));
+                    var copies = Copies.Run(catalog, settings, sources, to, toPool ? "pool" : "flat");
+                    Print(copies);
+                    return copies.Any(c => c.Status == "missing") ? 2 : 0;
+                }
+                case "origin":
+                    a.Validate();
+                    if (a.Pos.Count < 2)
+                        throw new ArgumentException("Name the files");
+                    Print(a.Pos.Skip(1).Select(p => catalog.CopyOrigin(Path.GetFullPath(p))));
                     return 0;
                 case "slice":
                     a.Validate("mode", "sensitivity", "division", "at", "layout", "start-note", "max", "bpm", "distinct");

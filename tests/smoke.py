@@ -1,5 +1,6 @@
 """Integration tests using synthetic WAVs; no audio library or converter required."""
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -31,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "rule", "rule add", "rule list", "discover", "instrument",
         "instrument show", "instrument build", "convert", "rename", "rename plan",
         "rename apply", "catalog", "catalog stats", "catalog export", "catalog import",
-        "slice", "analyze", "similar", "duplicates", "saved", "saved add", "saved list", "saved remove",
+        "slice", "copy", "origin", "map", "analyze", "similar", "duplicates", "saved", "saved add", "saved list", "saved remove",
     ):
         for flag in ("--help", "-h"):
             result = subprocess.run(
@@ -490,6 +491,24 @@ with tempfile.TemporaryDirectory() as tmp:
     assert abs(melody["slices"][1]["hz"] - 261.63) < 3, melody
     notes = invoke(home, "slice", str(base / "Loose" / "Melody_Line.wav"), "--bpm", "120", "--layout", "notes")["slices"]
     assert [x["plays"] for x in notes] == [57, 60, 64, 57] and sorted(x["note"] for x in notes if x["note"] is not None) == [57, 60, 64], notes
+    # A legato line: one continuous tone that moves between notes with no new attack.
+    legato = base / "Loose" / "Legato_Bass_Line.wav"
+    with wave.open(str(legato), "wb") as f:
+        f.setnchannels(1); f.setsampwidth(2); f.setframerate(44100)
+        phase, frames = 0.0, bytearray()
+        for n in range(88200):
+            hz = [110, 130.81, 164.81, 110][n // 22050]
+            phase += 2 * math.pi * hz / 44100
+            v = 0.5 * math.sin(phase) * min(1, n / 200) * min(1, (88200 - n) / 200)
+            frames += int(v * 32000).to_bytes(2, "little", signed=True)
+        f.writeframes(bytes(frames))
+    # At the lowest sensitivity the moves are not hits, so these cuts come from the pitch.
+    line = invoke(home, "slice", legato, "--sensitivity", "0")
+    assert line["tonal"] and [x["pitch"] for x in line["slices"]] == [45, 48, 52, 45], line
+    assert all(abs(x["start"] - i * 0.5) < 0.05 for i, x in enumerate(line["slices"])), line
+    # Where each slice's sound ends: a short hit stops well before the next cut.
+    hits = invoke(home, "slice", loop["id"])["slices"]
+    assert all(x["start"] < x["tail"] <= x["end"] for x in hits) and any(x["tail"] < x["end"] - 0.02 for x in hits), hits
     drone = invoke(home, "slice", str(base / "Loose" / "Drone_Line.wav"), "--at", "0,0.5,1,1.5")["slices"]
     assert [x["pitch"] for x in drone] == [62, 66, 66, 66], drone
     # Sounds: each distinct sound on its own note from C2, the rest playing the closest; more
@@ -529,6 +548,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert [len(p["matches"]) for p in pair] == [1, 0], pair  # the only other loop is an exact copy
     typed = invoke(home, "similar", "--to", kick["id"], "type:loop")[0]["matches"]
     assert typed and all(m["sample"]["type"] == "loop" for m in typed), typed  # a type in the query decides
+    # Map: the seed in the middle, the other kick nearer to it than the hat, all within -1..1.
+    mapped = invoke(home, "map", kick["id"])
+    assert mapped["seed"]["x"] == 0 and mapped["seed"]["y"] == 0 and mapped["seed"]["sample"]["id"] == kick["id"], mapped
+    where = {p["sample"]["name"]: math.hypot(p["x"], p["y"]) for p in mapped["points"]}
+    assert "Kick Deep Copy" not in where and where["Kick Round"] < where["Hat Tight"], where
+    assert all(-1 <= p["x"] <= 1 and -1 <= p["y"] <= 1 for p in mapped["points"]) and max(where.values()) > 0.99, mapped
+    assert len(invoke(home, "map", kick["id"], "--limit", "1")["points"]) == 1
     # Jams and random kits use one copy of identical files.
     jam = invoke(home, "jam", "--seed", "1")
     assert len([x for l in jam["roles"].values() for x in l]) == 1, jam
@@ -550,5 +576,33 @@ with tempfile.TemporaryDirectory() as tmp:
     assert invoke(home, "saved", "list") == [{"name": "deep KICKS", "query": "kick -copy"}]
     assert invoke(home, "saved", "remove", "Deep kicks") == []
     invoke(home, "saved", "remove", "Deep kicks", status=1)
+
+    # Copies into a project folder and into the shared pool; the originals stay where they are.
+    deep = root / "Hits" / "Kick_Deep.wav"
+    project = base / "Project" / "Media"
+    made = invoke(home, "copy", deep, root / "Hits" / "Hat_Tight.wav", base / "Loose" / "Melody_Line.wav", "--to", project)
+    assert [c["status"] for c in made] == ["copied"] * 3 and deep.exists(), made
+    assert made[0]["copy"] == str(project / "Kick_Deep.wav") and made[0]["id"] == kick["id"] and made[0]["library"] == "syn", made
+    assert made[2]["id"] is None and (project / "Melody_Line.wav").read_bytes() == (base / "Loose" / "Melody_Line.wav").read_bytes()
+    again = invoke(home, "copy", deep, "--to", project)
+    assert again[0]["status"] == "existing" and again[0]["copy"] == made[0]["copy"], again
+    # Another file of the same name keeps its name; this copy takes the next one.
+    shutil.copyfile(root / "Hits" / "Kick_Round.wav", base / "Kick_Deep.wav")
+    other = invoke(home, "copy", base / "Kick_Deep.wav", "--to", project)
+    assert other[0]["copy"] == str(project / "Kick_Deep 2.wav") and other[0]["status"] == "copied", other
+    assert invoke(home, "copy", project / "Kick_Deep.wav", "--to", project)[0]["status"] == "inside"
+    invoke(home, "copy", base / "nowhere.wav", "--to", project, status=2)
+    invoke(home, "copy", deep, status=1)
+    origin = invoke(home, "origin", project / "Kick_Deep.wav", deep)
+    assert origin[0]["source"] == str(deep) and origin[0]["id"] == kick["id"] and origin[1] is None, origin
+    pool = base / "Pool"
+    invoke(home, "config", "set", "pool", pool)
+    assert invoke(home, "doctor")["pool"] == str(pool)
+    pooled = invoke(home, "copy", deep, base / "Loose" / "Melody_Line.wav", "--pool")
+    assert pooled[0]["copy"] == str(pool / "syn" / "Hits" / "Kick_Deep.wav"), pooled
+    assert pooled[1]["copy"].startswith(str(pool / "other")) and pooled[1]["copy"].endswith("Melody_Line.wav"), pooled
+    # A copy of a copy still knows the sample.
+    onward = invoke(home, "copy", pooled[0]["copy"], "--to", base / "Second")
+    assert onward[0]["id"] == kick["id"] and invoke(home, "origin", onward[0]["copy"])[0]["id"] == kick["id"], onward
 
 print("Smoke tests passed")
